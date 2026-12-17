@@ -1,0 +1,118 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            artifact: ludgic-builder-windows-x64.zip
+          - os: ubuntu-24.04
+            artifact: ludgic-builder-linux-x64.tar.gz
+          - os: macos-15
+            artifact: ludgic-builder-macos-arm64.zip
+    env:
+      ARTIFACT: ${{ matrix.artifact }}
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up stable Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+
+      - name: Locate the Windows SDK shader compiler
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $fxc = Get-Item -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" |
+            Sort-Object -Property FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $fxc) { throw 'Install a Windows SDK containing x64\fxc.exe.' }
+          "GPUI_FXC_PATH=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake pkg-config libfontconfig1-dev libfreetype-dev \
+            libwayland-dev libx11-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan1
+
+      - name: Check the Xcode Metal toolchain
+        if: runner.os == 'macOS'
+        run: |
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent metalToolchain
+            xcrun -sdk macosx metal --version
+          fi
+          xcrun -sdk macosx --find metallib
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -LiteralPath target/release/ludgic-builder.exe -DestinationPath $env:ARTIFACT
+
+      - name: Package Linux executable
+        if: runner.os == 'Linux'
+        run: |
+          test -x target/release/ludgic-builder
+          tar -czf "$ARTIFACT" -C target/release ludgic-builder
+
+      - name: Bundle and ad hoc sign the macOS app
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          app="target/release/Ludgic Builder.app"
+          version=$(cargo metadata --format-version 1 --no-deps --locked |
+            jq -er '.packages[] | select(.name == "ludgic-builder") | .version | split("-")[0] | split("+")[0]')
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp assets/ludgic.icns "$app/Contents/Resources/"
+          install -m 755 target/release/ludgic-builder "$app/Contents/MacOS/ludgic-builder"
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>ludgic-builder</string>
+            <key>CFBundleIdentifier</key><string>com.Ludgic.Ludgic-Builder</string>
+            <key>CFBundleIconFile</key><string>ludgic.icns</string>
+            <key>CFBundleName</key><string>Ludgic Builder</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$version</string>
+            <key>CFBundleVersion</key><string>$GITHUB_RUN_NUMBER</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --force --sign - "$app"
+          codesign --verify --strict "$app"
+          ditto -c -k --keepParent "$app" "$ARTIFACT"
+
+      # Each platform already produced a single archive with the right file modes.
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ matrix.artifact }}
+          archive: false
+          if-no-files-found: error
