@@ -2,6 +2,8 @@
 
 mod autobuild;
 mod catalog;
+mod collection;
+mod combos;
 mod deck;
 mod fit;
 mod generate;
@@ -12,6 +14,7 @@ mod market;
 mod meta;
 mod pictures;
 mod pricing;
+mod query;
 mod recommended;
 #[cfg(test)]
 mod regression;
@@ -32,6 +35,15 @@ struct Assets;
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
         let data: &'static [u8] = match path {
+            "icons/play.svg" => include_bytes!("../assets/icons/play.svg"),
+            "icons/layers.svg" => include_bytes!("../assets/icons/layers.svg"),
+            "icons/shopping-cart.svg" => include_bytes!("../assets/icons/shopping-cart.svg"),
+            "icons/link.svg" => include_bytes!("../assets/icons/link.svg"),
+            "icons/history.svg" => include_bytes!("../assets/icons/history.svg"),
+            "icons/trash-2.svg" => include_bytes!("../assets/icons/trash-2.svg"),
+            "icons/sliders-horizontal.svg" => {
+                include_bytes!("../assets/icons/sliders-horizontal.svg")
+            }
             "icons/crest.svg" => include_bytes!("../assets/icons/crest.svg"),
             "icons/compass.svg" => include_bytes!("../assets/icons/compass.svg"),
             "icons/cards.svg" => include_bytes!("../assets/icons/cards.svg"),

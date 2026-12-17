@@ -7,35 +7,52 @@ impl Builder {
         let deck = &preview.deck;
         let stats = deck.stats(&self.catalog);
         let card = self.catalog.get(r.commander).unwrap();
-        let list = col()
-            .id("recipe-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .children(deck.cards.iter().enumerate().map(|(idx, (name, n))| {
-                let inspect = name.clone();
-                let card = self.catalog.get(name).unwrap();
-                row()
-                    .id(("preview-card", idx))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(rgb(GLOW)))
-                    .gap_3()
-                    .flex_none()
-                    .h(px(32.))
-                    .border_b_1()
-                    .border_color(rgb(LINE))
-                    .child(sub().w(px(25.)).child(format!("{n}×")))
-                    .child(div().min_w_0().flex_1().truncate().child(name.clone()))
-                    .child(cost(card))
-                    .child(
-                        sub()
-                            .w(px(74.))
-                            .text_right()
-                            .text_color(rgb(GOLD))
-                            .child(cards::quote(card, deck.currency)),
-                    )
-                    .on_click(cx.listener(move |s, _, w, cx| s.inspect(inspect.clone(), w, cx)))
-            }));
+        let lines: Vec<_> = deck
+            .cards
+            .iter()
+            .map(|(name, n)| (name.clone(), *n))
+            .collect();
+        let currency = deck.currency;
+        let list = uniform_list(
+            "recipe-list",
+            lines.len(),
+            cx.processor(move |s, range: std::ops::Range<usize>, _, cx| -> Vec<Div> {
+                range
+                    .map(|idx| {
+                        let (name, n) = &lines[idx];
+                        let inspect = name.clone();
+                        let card = s.catalog.get(name).unwrap();
+                        div().w_full().h(px(32.)).child(
+                            row()
+                                .id(("preview-card", idx))
+                                .cursor_pointer()
+                                .hover(|d| d.bg(rgb(GLOW)))
+                                .gap_3()
+                                .flex_none()
+                                .h(px(32.))
+                                .border_b_1()
+                                .border_color(rgb(LINE))
+                                .child(sub().w(px(25.)).child(format!("{n}×")))
+                                .child(div().min_w_0().flex_1().truncate().child(name.clone()))
+                                .child(cost(card))
+                                .child(
+                                    sub()
+                                        .w(px(74.))
+                                        .text_right()
+                                        .text_color(rgb(GOLD))
+                                        .child(cards::quote(card, currency)),
+                                )
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.inspect(inspect.clone(), w, cx)
+                                })),
+                        )
+                    })
+                    .collect()
+            }),
+        )
+        .flex_1()
+        .min_h_0()
+        .w_full();
         let mut guide = col()
             .id(("deck-guide", i))
             .w(px(314.))
@@ -298,7 +315,7 @@ impl Builder {
         let card = self.catalog.get(name).unwrap();
         let name = card.name.clone();
         let action = match self.page {
-            _ if matches!(self.return_to, Some(Dialog::Generate(_))) => None,
+            _ if self.return_to.is_some() => None,
             Page::Edit(_) if self.pane == Pane::Commander && card.commander => Some(
                 button("choose", "Set commander", "crown", true)
                     .on_click(cx.listener(move |s, _, w, cx| s.choose(name.clone(), w, cx))),
@@ -327,11 +344,24 @@ impl Builder {
         };
         let height = height.min(px(510.));
         let width = (f32::from(height) - 48.) / 1.396;
+        let turn = self.motion.turn();
+        let show_back = turn >= 0.5;
+        let projected = (std::f32::consts::PI * turn).cos().abs().max(0.018);
+        // Start fetching the new face immediately. Only switch the visible scan at the edge.
+        if self.card_back != show_back {
+            let _ = self.scan(card, true, self.card_back, width, cx);
+        }
         let scan = col()
             .items_center()
             .gap_2()
             .flex_none()
-            .child(self.scan(card, true, self.card_back, width, cx))
+            .child(
+                row()
+                    .w(px(width))
+                    .h(px(width * 1.396))
+                    .justify_center()
+                    .child(self.projected_scan(card, true, show_back, width, projected, cx)),
+            )
             .when(card.back_image_id.is_some(), |d| {
                 d.child(
                     button(
@@ -387,9 +417,10 @@ impl Builder {
                             .child(cards::quote(card, currency)),
                     )
             }));
-        let card = &card.display_face(self.card_back);
+        let ownership = self.card_ownership(card, cx);
+        let card = &card.display_face(show_back);
         let body = col()
-            .id(if self.card_back {
+            .id(if show_back {
                 "card-back-description"
             } else {
                 "card-description"
@@ -398,6 +429,7 @@ impl Builder {
             .min_h_0()
             .overflow_y_scroll()
             .gap_3()
+            .opacity(0.58 + 0.42 * projected)
             .child(serif(25.).child(card.name.clone()))
             .child(
                 row()
@@ -432,7 +464,8 @@ impl Builder {
             )
             .child(sub().child(format!("Art by {}", card.artist)));
         row().items_start().gap_5().h(height).child(scan).child(
-            col().h_full().flex_1().min_w_0().gap_3().child(body)
+            col().h_full().flex_1().min_w_0().gap_2().child(body)
+                .child(ownership)
                 .child(prices)
                 .child(sub().child(format!("Scryfall  ·  {}  ·  Lowest nonfoil estimate, or foil when flagged. Images may show a different printing.",self.catalog.price_date())))
                 .child(row().gap_2()
@@ -444,7 +477,14 @@ impl Builder {
     pub(super) fn overlay(&self, dialog: &Dialog, window: &Window, cx: &mut Context<Self>) -> Div {
         let height = window.viewport_size().height - px(150.);
         let width = match dialog {
-            Dialog::Preview(_) => 828.,
+            Dialog::Preview(_)
+            | Dialog::Playtest(_)
+            | Dialog::Inventory(_)
+            | Dialog::InventoryImport(_)
+            | Dialog::Notebook(_)
+            | Dialog::Versions(_)
+            | Dialog::Combos(_) => 828.,
+            Dialog::Toolbox(_) | Dialog::SearchHelp => 740.,
             Dialog::Swap(_) => 600.,
             Dialog::Card(_) => 828.,
             Dialog::Budget(_) => 505.,
@@ -453,6 +493,14 @@ impl Builder {
             _ => 482.,
         };
         let body = match dialog {
+            Dialog::Playtest(game) => self.playtest_view(game, height, cx),
+            Dialog::Inventory(deck) => self.inventory_view(*deck, height, cx),
+            Dialog::InventoryImport(draft) => self.inventory_import_view(draft, height, cx),
+            Dialog::Versions(compare) => self.versions_view(compare, height, cx),
+            Dialog::Notebook(form) => self.notebook_view(form, height, cx),
+            Dialog::Combos(i) => self.combos_view(*i, height, cx),
+            Dialog::Toolbox(i) => self.toolbox(*i, height, cx),
+            Dialog::SearchHelp => self.query_help(height, cx),
             Dialog::Budget(i) => self.budget_dialog(*i, cx),
             Dialog::Generate(form) => self.generator_view(form, height, cx),
             Dialog::Fit { index, swaps, .. } => self.fit_view(*index, swaps.as_deref(), height, cx),
@@ -548,6 +596,8 @@ impl Builder {
                 col()
                     .gap_4()
                     .child(serif(26.).child("Ludgic Builder"))
+                    .child(self.motion_options(cx))
+                    .child(divider())
                     .child(sub().child(data))
                     .child(sub().child(notice))
                     .child(sub().child(privacy))
@@ -555,11 +605,13 @@ impl Builder {
                     .child(self.price_status(cx))
             }
         };
+        let shade = self.motion.shade();
+        let reveal = self.motion.panel().min(shade);
         div()
             .absolute()
             .inset_0()
             .occlude()
-            .bg(rgba(0x04050bd9))
+            .bg(rgba(0x04050b00 | (217. * shade).round() as u32))
             .flex()
             .items_center()
             .justify_center()
@@ -567,6 +619,8 @@ impl Builder {
                 panel()
                     .w(px(width))
                     .relative()
+                    .top(px((1. - reveal) * 10.))
+                    .opacity(0.18 + 0.82 * reveal)
                     .p_6()
                     .pt(px(38.))
                     .gap_4()

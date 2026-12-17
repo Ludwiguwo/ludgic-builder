@@ -2,6 +2,39 @@ use super::*;
 
 const BATCH: usize = 60;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Group {
+    Type,
+    Mana,
+    Price,
+    Color,
+    Tags,
+    Owned,
+}
+
+impl Group {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Type => "By type",
+            Self::Mana => "By mana",
+            Self::Price => "By price",
+            Self::Color => "By color",
+            Self::Tags => "By tag",
+            Self::Owned => "Owned",
+        }
+    }
+    fn next(self) -> Self {
+        match self {
+            Self::Type => Self::Mana,
+            Self::Mana => Self::Price,
+            Self::Price => Self::Color,
+            Self::Color => Self::Tags,
+            Self::Tags => Self::Owned,
+            Self::Owned => Self::Type,
+        }
+    }
+}
+
 impl Builder {
     pub(super) fn library(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let width = f32::from(window.viewport_size().width) - 112.;
@@ -21,10 +54,16 @@ impl Builder {
                 row()
                     .gap_4()
                     .child(serif(32.).child("Card library"))
-                    .child(sub().child(format!("{},{:03} cards", count / 1000, count % 1000)))
+                    .when(width >= 890., |d| {
+                        d.child(sub().child(format!("{},{:03} cards", count / 1000, count % 1000)))
+                    })
                     .child(space())
+                    .child(
+                        button("inventory", "Collection", "layers", false)
+                            .on_click(cx.listener(|s, _, w, cx| s.open_inventory(None, w, cx))),
+                    )
                     .child(self.market_toggle(false, cx))
-                    .child(sub().child("Color identity"))
+                    .when(width >= 930., |d| d.child(sub().child("Color identity")))
                     .child(self.filters(cx)),
             )
             .child(
@@ -45,9 +84,24 @@ impl Builder {
         let choosing = deck.is_some() && self.pane == Pane::Commander;
         let leader = deck.and_then(|d| self.catalog.get(&d.commander));
         let available = deck.and_then(|d| pricing::BudgetFilter::new(d, &self.catalog, choosing));
-        let list: Vec<_> = self
-            .catalog
-            .search(&query, choosing || self.leaders_only)
+        let mut search_error = None;
+        let candidates: Box<dyn Iterator<Item = &Card> + '_> = if crate::query::is_advanced(&query)
+        {
+            match self.advanced_matches(&query, deck) {
+                Ok(list) => Box::new(
+                    list.into_iter()
+                        .filter(|card| !(choosing || self.leaders_only) || card.commander),
+                ),
+                Err(error) => {
+                    search_error = Some(error);
+                    Box::new(std::iter::empty())
+                }
+            }
+        } else {
+            Box::new(self.catalog.search(&query, choosing || self.leaders_only))
+        };
+        let list: Vec<_> = candidates
+            .filter(|card| !self.owned_only || self.inventory.cards().contains_key(&card.name))
             .filter(|card| self.color.is_none_or(|c| card.colors.contains(c)))
             .filter(|card| {
                 choosing || leader.is_none_or(|l| card.colors.chars().all(|c| l.colors.contains(c)))
@@ -122,6 +176,19 @@ impl Builder {
                                 .prefix(icon("search", 16., MUTED)),
                         ),
                     )
+                    .child(
+                        tab(
+                            "query-help",
+                            if self.owned_only { "Owned" } else { "Filters" },
+                            self.owned_only,
+                        )
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            s.message = None;
+                            s.dialog = Some(Dialog::SearchHelp);
+                            w.focus(&s.focus);
+                            cx.notify();
+                        })),
+                    )
                     .when(available.is_some(), |d| {
                         d.child(
                             tab("affordable", "Within budget", self.affordable).on_click(
@@ -163,11 +230,9 @@ impl Builder {
             )
             .child(divider())
             .when(empty, |d| {
-                d.child(
-                    sub()
-                        .p_5()
-                        .child("No matching cards. Try another name or adjust your filters."),
-                )
+                d.child(sub().p_5().child(search_error.unwrap_or_else(|| {
+                    "No matching cards. Try another name or adjust your filters.".into()
+                })))
             })
             .when(!empty, |d| d.child(results))
             .when(page > 0 || has_next, |d| {
@@ -264,8 +329,47 @@ impl Builder {
                 })
                 .copied()
                 .unwrap_or("Other");
+            let group = match self.grouping {
+                Group::Type => kind.to_owned(),
+                Group::Mana => card
+                    .map(|c| {
+                        if crate::deck::is_land(c) {
+                            "Lands".into()
+                        } else if c.mana_value >= 7. {
+                            "Mana value 7+".into()
+                        } else {
+                            format!("Mana value {}", c.mana_value)
+                        }
+                    })
+                    .unwrap_or_else(|| "Unknown".into()),
+                Group::Color => card
+                    .map(|c| match c.colors.as_str() {
+                        "" => "Colorless",
+                        "G" => "Green",
+                        "W" => "White",
+                        "U" => "Blue",
+                        "R" => "Red",
+                        "B" => "Black",
+                        _ => "Multicolor",
+                    })
+                    .unwrap_or("Unknown")
+                    .to_owned(),
+                Group::Price => "Highest total first".into(),
+                Group::Tags => deck
+                    .tags
+                    .get(name)
+                    .and_then(|tags| tags.first())
+                    .cloned()
+                    .unwrap_or_else(|| "Untagged".into()),
+                Group::Owned => if self.inventory.count(name) >= quantity {
+                    "In collection"
+                } else {
+                    "Need copies"
+                }
+                .into(),
+            };
             groups
-                .entry(kind)
+                .entry(group)
                 .or_insert_with(Vec::new)
                 .push((name, quantity, card));
         }
@@ -279,7 +383,15 @@ impl Builder {
                 ));
         }
         let mut entries = vec![];
-        for (kind, group) in groups {
+        for (kind, mut group) in groups {
+            if self.grouping == Group::Price {
+                group.sort_by_key(|(_, qty, card)| {
+                    std::cmp::Reverse(
+                        card.and_then(|c| deck.currency.price(c))
+                            .map(|price| u64::from(price) * u64::from(*qty)),
+                    )
+                });
+            }
             let count = group
                 .iter()
                 .fold(0u32, |acc, (_, n, _)| acc.saturating_add(*n));
@@ -290,7 +402,7 @@ impl Builder {
         }
         col().flex_1().min_h_0().child(
             uniform_list(
-                "mainboard",
+                ("mainboard", self.grouping as usize),
                 entries.len(),
                 cx.processor(move |s, range: std::ops::Range<usize>, _, cx| -> Vec<Div> {
                     range
@@ -307,7 +419,7 @@ impl Builder {
                                 return line
                                     .gap_2()
                                     .bg(rgb(BG))
-                                    .child(label().child(name.clone()))
+                                    .child(label().truncate().child(name.clone()))
                                     .child(sub().child(qty.to_string()));
                             }
                             let card = s.catalog.get(name);
@@ -387,40 +499,6 @@ impl Builder {
         )
     }
 
-    fn stats(&self, deck: &Deck, issues: &[String]) -> Div {
-        let stats = deck.stats(&self.catalog);
-        let max = stats.curve.iter().copied().max().unwrap_or(1).max(1) as f32;
-        let graph = row().items_end().gap_3().h(px(138.)).flex_none().children(
-            stats.curve.iter().enumerate().map(|(i, &n)| {
-                col()
-                    .flex_1()
-                    .gap_1()
-                    .items_center()
-                    .child(sub().child(n.to_string()))
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(48.))
-                            .h(px(2. + 84. * n as f32 / max))
-                            .rounded_t_sm()
-                            .bg(rgb(GOLD)),
-                    )
-                    .child(sub().child(if i == 7 {
-                        "7+".to_string()
-                    } else {
-                        i.to_string()
-                    }))
-            }),
-        );
-        col().flex_1().min_h_0().child(col().id("checks").size_full().overflow_y_scroll().p_5().gap_3()
-            .child(serif(23.).child("Mana curve"))
-            .child(sub().child(format!("{} lands   ·   {:.2} average mana value excluding lands",stats.lands,stats.average)))
-            .child(graph).child(divider()).child(serif(23.).child("Deck checks"))
-            .when(issues.is_empty(),|d|d.child(row().gap_2().text_color(rgb(GREEN)).child(icon("circle-check",18.,GREEN)).child("All standard checks passed.")))
-            .children(issues.iter().map(|msg|row().gap_2().flex_none().child(icon("triangle-alert",16.,GOLD)).child(div().flex_1().child(msg.clone()))))
-            .child(sub().child("Checks use one commander, printed color identity, card limits and the bundled legality snapshot.")))
-    }
-
     pub(super) fn editor(&self, i: usize, cx: &mut Context<Self>) -> Div {
         let deck = &self.decks[i];
         let issues = deck.issues(&self.catalog);
@@ -452,7 +530,7 @@ impl Builder {
         let tools = match self.pane {
             Pane::Search | Pane::Commander => self.search(Some(deck), 1, 0., cx),
             Pane::Picks => self.suggestions(deck, cx),
-            Pane::Stats => self.stats(deck, &issues),
+            Pane::Stats => self.stats(deck, &issues, cx),
         };
         let status = if issues.is_empty() {
             "Checks passed".to_string()
@@ -473,28 +551,23 @@ impl Builder {
                     .on_click(cx.listener(|s, _, w, cx| s.name_dialog(None, true, w, cx))),
             )
             .child(space())
-            .when(self.save_error.is_none(), |d| {
-                d.child(sub().flex_none().child("Saved locally"))
-            })
             .when(!self.previous.is_empty(), |d| {
                 d.child(
-                    button("undo", "Undo", "undo-2", false).on_click(cx.listener(
-                        move |s, _, _, cx| {
-                            if let Some(prev) = s.previous.pop() {
-                                s.decks[i] = prev;
-                                s.picks = s.decks[i].suggestions(&s.catalog);
-                                s.reset_results();
-                                s.save();
-                                s.message = None;
-                                if s.decks[i].commander.is_empty() {
-                                    s.pane = Pane::Commander;
-                                }
-                            }
-                            cx.notify();
-                        },
-                    )),
+                    button("undo", "Undo", "undo-2", false)
+                        .px_3()
+                        .on_click(cx.listener(|s, _, _, cx| s.history_step(false, cx))),
                 )
             })
+            .when(!self.redo.is_empty(), |d| {
+                d.child(
+                    tool("redo", "redo-2")
+                        .on_click(cx.listener(|s, _, _, cx| s.history_step(true, cx))),
+                )
+            })
+            .child(
+                button("playtest", "Playtest", "play", false)
+                    .on_click(cx.listener(move |s, _, w, cx| s.start_playtest(i, w, cx))),
+            )
             .child(
                 button("export", "Copy list", "copy", false).on_click(cx.listener(
                     move |s, _, _, cx| {
@@ -507,13 +580,14 @@ impl Builder {
                 )),
             )
             .child(
-                tab("delete", "Delete", false)
-                    .text_color(rgb(RED))
-                    .on_click(cx.listener(move |s, _, _, cx| {
+                button("tools", "Deck tools", "sliders-horizontal", true).on_click(cx.listener(
+                    move |s, _, w, cx| {
+                        w.focus(&s.focus);
                         s.message = None;
-                        s.dialog = Some(Dialog::Remove(i));
+                        s.dialog = Some(Dialog::Toolbox(i));
                         cx.notify();
-                    })),
+                    },
+                )),
             );
         let left = panel()
             .flex_1()
@@ -581,6 +655,20 @@ impl Builder {
                             .child(format!("{} / 100 cards", deck.count())),
                     )
                     .child(
+                        tab(
+                            "group-by",
+                            self.grouping.title(),
+                            self.grouping != Group::Type,
+                        )
+                        .h(px(28.))
+                        .px_2()
+                        .child(icon("chevron-right", 14., MUTED))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.grouping = s.grouping.next();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
                         row()
                             .id("status")
                             .gap_2()
@@ -597,6 +685,7 @@ impl Builder {
                             ))
                             .child(status)
                             .on_click(cx.listener(|s, _, _, cx| {
+                                s.analysis.show_checks();
                                 s.pane = Pane::Stats;
                                 cx.notify();
                             })),
@@ -627,7 +716,7 @@ impl Builder {
                         .min_w_0()
                         .child(tabs)
                         .child(divider())
-                        .child(tools),
+                        .child(tools.opacity(0.6 + 0.4 * self.motion.content())),
                 ),
             )
     }

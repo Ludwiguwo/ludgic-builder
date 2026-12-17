@@ -4,7 +4,7 @@ use std::{cmp::Reverse, collections::HashMap};
 use crate::{
     catalog::{Card, Catalog},
     deck::{Deck, THEMES, front_type, in_identity, is_land, mentions},
-    generate::complete,
+    generate::complete_with_inventory,
     pricing::estimate,
     recommended::RECIPES,
 };
@@ -12,6 +12,15 @@ use crate::{
 const ATTEMPTS: usize = 6;
 
 pub fn build(draft: &Deck, catalog: &Catalog, variant: usize) -> Result<Deck, String> {
+    build_with_inventory(draft, catalog, variant, None)
+}
+
+pub fn build_with_inventory(
+    draft: &Deck,
+    catalog: &Catalog,
+    variant: usize,
+    inventory: Option<&crate::collection::Inventory>,
+) -> Result<Deck, String> {
     let budget = draft
         .budget_cents
         .ok_or("Set a budget to generate a deck.")?;
@@ -27,7 +36,7 @@ pub fn build(draft: &Deck, catalog: &Catalog, variant: usize) -> Result<Deck, St
         deck
     };
     if !draft.commander.is_empty() {
-        return complete(draft, catalog).map(named);
+        return complete_with_inventory(draft, catalog, inventory).map(named);
     }
 
     if draft.count() > 99 {
@@ -44,21 +53,22 @@ pub fn build(draft: &Deck, catalog: &Catalog, variant: usize) -> Result<Deck, St
             draft.currency.code()
         ));
     }
-    // Every quoted copy costs at least one cent, including basic lands.
-    let room = budget.saturating_sub(estimate(draft, catalog).known_cents);
-    if room < u64::from(100 - draft.count()) {
+    let base = inventory.map(|inv| inv.missing(draft));
+    let already = estimate(base.as_ref().unwrap_or(draft), catalog).known_cents;
+    let room = budget.saturating_sub(already);
+    if already > budget || (inventory.is_none() && room < u64::from(100 - draft.count())) {
         return Err("Raise the budget or remove some cards to cover all 100 cards.".into());
     }
 
     let mut next = draft.clone();
-    for leader in choices(draft, catalog, room, variant) {
+    for leader in choices(draft, catalog, room, variant, inventory) {
         next.commander.clone_from(&leader.name);
         // Automatic candidates already match all colors and exclude owned
         // cards. Any remaining draft issue applies to every attempt.
         if let Some(issue) = next.partial_issues(catalog).into_iter().next() {
             return Err(issue);
         }
-        if let Ok(deck) = complete(&next, catalog) {
+        if let Ok(deck) = complete_with_inventory(&next, catalog, inventory) {
             return Ok(named(deck));
         }
     }
@@ -68,7 +78,13 @@ pub fn build(draft: &Deck, catalog: &Catalog, variant: usize) -> Result<Deck, St
     ))
 }
 
-fn choices<'a>(draft: &Deck, catalog: &'a Catalog, room: u64, variant: usize) -> Vec<&'a Card> {
+fn choices<'a>(
+    draft: &Deck,
+    catalog: &'a Catalog,
+    room: u64,
+    variant: usize,
+    inventory: Option<&crate::collection::Inventory>,
+) -> Vec<&'a Card> {
     let main: Vec<_> = draft.cards.keys().filter_map(|s| catalog.get(s)).collect();
     let mut themes = [0usize; THEMES.len()];
     let mut kinds = HashMap::new();
@@ -99,7 +115,14 @@ fn choices<'a>(draft: &Deck, catalog: &'a Catalog, room: u64, variant: usize) ->
         let Some(price) = draft.currency.price(leader) else {
             continue;
         };
-        if u64::from(price) + u64::from(open) > room
+        let owned = inventory.is_some_and(|inv| inv.cards().contains_key(&leader.name));
+        let price = if owned { 0 } else { price };
+        let reserve = if inventory.is_some() {
+            0
+        } else {
+            u64::from(open)
+        };
+        if u64::from(price) + reserve > room
             || main
                 .iter()
                 .any(|c| c.name == leader.name || !in_identity(c, leader))
@@ -139,6 +162,7 @@ fn choices<'a>(draft: &Deck, catalog: &'a Catalog, room: u64, variant: usize) ->
         }
         let recipe = RECIPES.iter().any(|r| r.commander == leader.name);
         let priority = (
+            !owned,
             u64::from(price) > target,
             colors,
             Reverse(synergy),
@@ -260,7 +284,7 @@ mod tests {
             budget_cents: Some(200),
             ..Deck::default()
         };
-        let picks = choices(&draft, &catalog, 199, usize::MAX);
+        let picks = choices(&draft, &catalog, 199, usize::MAX, None);
         assert_eq!(picks.len(), 1);
         assert_eq!(picks[0].name, "Zada, Hedron Grinder");
         draft.cards.insert("Feather, the Redeemed".into(), 1);
@@ -295,7 +319,7 @@ mod tests {
             budget_cents: Some(991),
             ..Deck::default()
         };
-        let picks = choices(&draft, &catalog, 991, 0);
+        let picks = choices(&draft, &catalog, 991, 0, None);
         assert_eq!(picks.len(), ATTEMPTS);
         assert_eq!(picks.last().unwrap().name, fallback);
         let deck = build(&draft, &catalog, 0).unwrap();

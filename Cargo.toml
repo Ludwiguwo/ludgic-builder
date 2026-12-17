@@ -6,6 +6,8 @@ description = "An offline-first Magic: The Gathering Commander deck builder"
 publish = false
 
 [dependencies]
+csv = "1.4"
+rand = "0.9"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 gpui = "=0.2.2"
 serde = { version = "1", features = ["derive"] }
@@ -25,6 +27,9 @@ debug = 0
 [profile.release]
 strip = true
 
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"

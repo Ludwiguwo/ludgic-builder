@@ -1,12 +1,20 @@
+mod analysis;
 mod budget;
 mod cards;
+mod collection;
+mod combos;
 mod discover;
 mod editor;
 mod generator;
+mod motion;
+mod notebook;
 mod optimize;
 mod overlays;
+mod playtest;
 mod prices;
 mod style;
+mod toolbox;
+pub(crate) mod versions;
 
 use discover::{Preview, Shelf};
 
@@ -55,15 +63,38 @@ enum Dialog {
         swaps: Option<Vec<(String, String)>>,
     },
     Import,
+    Toolbox(usize),
+    SearchHelp,
+    Playtest(Box<playtest::Playtest>),
+    Inventory(Option<usize>),
+    InventoryImport(Box<collection::ImportPreview>),
+    Notebook(Box<notebook::Notebook>),
+    Versions(Box<versions::Comparison>),
+    Combos(usize),
     About,
 }
 
 pub struct Builder {
     catalog: Catalog,
+    inventory: crate::collection::Inventory,
+    inventory_query: Entity<InputState>,
+    inventory_missing_only: bool,
+    purchase_input: Entity<InputState>,
+    offers: RefCell<Option<Vec<discover::Offer>>>,
+    version_input: Entity<InputState>,
+    combo_finder: RefCell<combos::Finder>,
+    analysis: analysis::AnalysisState,
+    search_cache: RefCell<Option<toolbox::SearchResult>>,
+    owned_only: bool,
+    grouping: editor::Group,
+    discover_owned: bool,
+    redo: Vec<Deck>,
     decks: Vec<Deck>,
     page: Page,
     pane: Pane,
     dialog: Option<Dialog>,
+    closing: Option<Dialog>,
+    motion: motion::Motion,
     previous: Vec<Deck>,
     picks: Vec<Suggestion>,
     featured: usize,
@@ -80,6 +111,7 @@ pub struct Builder {
     results_scroll: UniformListScrollHandle,
     budget_input: Entity<InputState>,
     draft_currency: Currency,
+    draft_purchase: bool,
     market: Currency,
     gallery: bool,
     card_back: bool,
@@ -106,6 +138,24 @@ impl Builder {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let query =
             cx.new(|cx| single_line(window, cx).placeholder("Search by name, type or rules text"));
+        let inventory_query =
+            cx.new(|cx| single_line(window, cx).placeholder("Find a card by name"));
+        let version_input = cx.new(|cx| single_line(window, cx).placeholder("Version name"));
+        for input in [&inventory_query, &version_input] {
+            cx.subscribe(input, |_, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+        let purchase_input = cx.new(|cx| single_line(window, cx).placeholder("No limit"));
+        cx.subscribe(&purchase_input, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let title = cx.new(|cx| single_line(window, cx).placeholder("Deck name"));
         cx.subscribe(&query, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) {
@@ -158,6 +208,19 @@ impl Builder {
         };
         let mut builder = Self {
             catalog: crate::updates::initial(),
+            inventory: crate::collection::Inventory::load(),
+            inventory_query,
+            inventory_missing_only: false,
+            purchase_input,
+            offers: Default::default(),
+            version_input,
+            combo_finder: Default::default(),
+            analysis: Default::default(),
+            search_cache: RefCell::new(None),
+            owned_only: false,
+            grouping: editor::Group::Type,
+            discover_owned: false,
+            redo: Vec::new(),
             leader_input,
             prices: crate::updates::Status::Checking,
             prices_persisted: true,
@@ -167,6 +230,8 @@ impl Builder {
             page: Page::Discover,
             pane: Pane::Search,
             dialog: None,
+            closing: None,
+            motion: motion::Motion::new(),
             previous: vec![],
             picks: vec![],
             featured: 0,
@@ -183,6 +248,7 @@ impl Builder {
             results_scroll: UniformListScrollHandle::new(),
             budget_input,
             draft_currency: Currency::Eur,
+            draft_purchase: false,
             market: Currency::Eur,
             gallery: true,
             card_back: false,
@@ -193,12 +259,15 @@ impl Builder {
             save_error,
             focus: cx.focus_handle(),
         };
+        builder.read_motion_setting(cx);
         builder.schedule_prices(cx);
         builder
     }
 
     fn reset_results(&mut self) {
         self.batch = 0;
+        self.search_cache.get_mut().take();
+        self.offers.get_mut().take();
         self.results_scroll
             .scroll_to_item_strict(0, ScrollStrategy::Top);
     }
@@ -213,6 +282,10 @@ impl Builder {
 
     fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
+        self.analysis = Default::default();
+        self.owned_only = false;
+        self.redo.clear();
+        self.closing = None;
         self.return_to = None;
         self.affordable = false;
         self.dialog = None;
@@ -317,6 +390,9 @@ impl Builder {
             return;
         }
         self.message = None;
+        self.redo.clear();
+        self.search_cache.get_mut().take();
+        self.offers.get_mut().take();
         self.previous
             .push(std::mem::replace(&mut self.decks[i], next));
         if self.previous.len() > 50 {
@@ -356,10 +432,19 @@ impl Builder {
         let Some(card) = self.catalog.get(&name) else {
             return;
         };
-        self.return_to = self
-            .dialog
-            .take()
-            .filter(|dialog| matches!(dialog, Dialog::Preview(_) | Dialog::Generate(_)));
+        self.return_to = self.dialog.take().filter(|dialog| {
+            matches!(
+                dialog,
+                Dialog::Preview(_)
+                    | Dialog::Generate(_)
+                    | Dialog::Playtest(_)
+                    | Dialog::Inventory(_)
+                    | Dialog::InventoryImport(_)
+                    | Dialog::Notebook(_)
+                    | Dialog::Versions(_)
+                    | Dialog::Combos(_)
+            )
+        });
         self.dialog = Some(Dialog::Card(card.name.clone()));
         self.card_back = false;
         self.message = None;
@@ -368,6 +453,17 @@ impl Builder {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.return_to.is_none()
+            && !self.motion.reduced()
+            && matches!(
+                self.dialog,
+                Some(Dialog::Preview(_) | Dialog::Card(_) | Dialog::About | Dialog::Budget(_))
+            )
+        {
+            self.closing = self.dialog.take();
+        }
+        self.search_cache.get_mut().take();
+        self.offers.get_mut().take();
         self.dialog = self.return_to.take();
         self.message = None;
         window.focus(&self.focus);
@@ -375,7 +471,9 @@ impl Builder {
     }
 
     fn nav(&self, wide: bool, cx: &mut Context<Self>) -> Div {
+        let indicator = self.motion.underline();
         let mut bar = row()
+            .relative()
             .h(px(72.))
             .flex_none()
             .px(px(if wide { 36. } else { 18. }))
@@ -393,11 +491,14 @@ impl Builder {
                     .when(wide, |d| d.child(serif(25.).child("Ludgic Builder")))
                     .on_click(cx.listener(|s, _, w, cx| s.go(Page::Discover, w, cx))),
             );
-        for (page, image, text) in [
+        for (index, (page, image, text)) in [
             (Page::Discover, "compass", "Discover"),
             (Page::Decks, "cards", "My decks"),
             (Page::Library, "book-open", "Card library"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let active =
                 self.page == page || (page == Page::Decks && matches!(self.page, Page::Edit(_)));
             let color = if active { GOLD } else { MUTED };
@@ -409,17 +510,26 @@ impl Builder {
                     .cursor_pointer()
                     .text_color(rgb(color))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .border_b_2()
-                    .border_color(if active { rgb(GOLD) } else { rgb(BAR) })
+                    .relative()
+                    .pb(px(2.))
+                    .child(indicator.anchor(index))
                     .hover(|d| d.text_color(rgb(TEXT)))
                     .child(icon(image, 18., color))
                     .child(text)
                     .on_click(cx.listener(move |s, _, w, cx| s.go(page, w, cx))),
             );
         }
-        bar.child(space()).child(
+        bar.child(indicator.line()).child(space()).child(
             row()
                 .gap_3()
+                .child(
+                    tool("settings", "settings").on_click(cx.listener(|s, _, w, cx| {
+                        s.dialog = Some(Dialog::About);
+                        s.message = None;
+                        w.focus(&s.focus);
+                        cx.notify();
+                    })),
+                )
                 .child(
                     button("new", "New deck", "plus", false)
                         .on_click(cx.listener(|s, _, w, cx| s.name_dialog(None, false, w, cx))),
@@ -451,7 +561,8 @@ impl Builder {
 
 impl Render for Builder {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let wide = window.viewport_size().width >= px(1050.);
+        self.advance_motion(window);
+        let wide = window.viewport_size().width >= px(1100.);
         let body = match self.page {
             Page::Discover => self.discover(wide, cx),
             Page::Decks => self.collection(wide, cx),
@@ -487,8 +598,14 @@ impl Render for Builder {
                 d.when_some(self.message.clone(), |d, m| d.child(self.notice(m, cx)))
             })
             .child(body)
-            .when_some(self.dialog.as_ref(), |d, dialog| {
-                d.child(self.overlay(dialog, window, cx))
-            })
+            .when_some(
+                self.dialog.as_ref().or(self.closing.as_ref()),
+                |d, dialog| {
+                    d.child(self.overlay(dialog, window, cx))
+                        .when(self.dialog.is_none(), |d| {
+                            d.child(div().absolute().inset_0().occlude())
+                        })
+                },
+            )
     }
 }

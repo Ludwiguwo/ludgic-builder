@@ -15,7 +15,17 @@ pub struct Deck {
     #[serde(default)]
     pub budget_cents: Option<u64>,
     #[serde(default)]
+    pub purchase_cents: Option<u64>,
+    #[serde(default)]
     pub currency: Currency,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub tags: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub considering: Vec<String>,
+    #[serde(default)]
+    pub versions: Vec<crate::ui::versions::Version>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -133,6 +143,7 @@ impl Deck {
             return Err(format!("{} is already at its limit of {limit}.", card.name));
         }
         *self.cards.entry(card.name.clone()).or_default() += 1;
+        self.considering.retain(|name| name != &card.name);
         Ok(())
     }
 
@@ -588,7 +599,12 @@ impl Deck {
         owned.insert(commander.name.as_str());
         let mut picks = vec![];
         // Each recipe starts with its signature cards, in priority order.
-        if let Some(recipe) = RECIPES.iter().find(|r| r.commander == commander.name) {
+        if let Some(recipe) = RECIPES
+            .iter()
+            .chain(crate::starters::STARTERS.iter().map(|s| &s.recipe))
+            .chain(crate::meta::META.iter().map(|entry| &entry.recipe))
+            .find(|r| r.commander == commander.name)
+        {
             for card in recipe
                 .cards
                 .lines()

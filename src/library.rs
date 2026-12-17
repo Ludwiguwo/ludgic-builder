@@ -238,6 +238,7 @@ mod tests {
             cards: [("Island".into(), 5)].into(),
             budget_cents: Some(12_505),
             currency: Currency::Usd,
+            ..Deck::default()
         };
         save_to(&path, &[deck.clone(), Deck::default()])?;
         let loaded = load_from(&path)?;

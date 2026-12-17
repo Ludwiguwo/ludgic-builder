@@ -13,7 +13,12 @@ fn estimated_cost(currency: Currency, estimate: pricing::Estimate) -> Div {
     )
 }
 
-fn budget_progress(currency: Currency, estimate: pricing::Estimate, limit: u64) -> Div {
+fn budget_progress(
+    currency: Currency,
+    estimate: pricing::Estimate,
+    limit: u64,
+    progress: Option<f32>,
+) -> Div {
     let known = estimate.known_cents;
     let difference = currency.format(known.abs_diff(limit));
     let (balance, tone) = if known > limit {
@@ -23,7 +28,7 @@ fn budget_progress(currency: Currency, estimate: pricing::Estimate, limit: u64) 
     } else {
         (format!("{difference} remaining"), GREEN)
     };
-    let fraction = (known as f32 / limit.max(1) as f32).min(1.);
+    let fraction = progress.unwrap_or_else(|| (known as f32 / limit.max(1) as f32).min(1.));
     row()
         .flex_1()
         .min_w_0()
@@ -41,10 +46,30 @@ fn budget_progress(currency: Currency, estimate: pricing::Estimate, limit: u64) 
 }
 
 impl Builder {
+    pub(super) fn budget_scope(&self, cx: &mut Context<Self>) -> Div {
+        row()
+            .gap_1()
+            .child(label().mr_2().child("BUDGET"))
+            .children([(false, "Whole deck"), (true, "Missing cards")].map(
+                |(purchase, caption)| {
+                    tab(caption, caption, self.draft_purchase == purchase)
+                        .h(px(30.))
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.draft_purchase = purchase;
+                            s.message = None;
+                            s.budget_input.update(cx, |field, cx| field.focus(w, cx));
+                            cx.notify();
+                        }))
+                },
+            ))
+    }
+
     pub(super) fn open_budget(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         let deck = &self.decks[i];
+        self.draft_purchase = deck.purchase_cents.is_some();
         let value = deck
             .budget_cents
+            .or(deck.purchase_cents)
             .map(|cents| format!("{}.{:02}", cents / 100, cents % 100))
             .unwrap_or_default();
         self.draft_currency = deck.currency;
@@ -72,9 +97,18 @@ impl Builder {
         };
         let currency = self.draft_currency;
         let deck = &self.decks[i];
-        if deck.budget_cents != budget || deck.currency != currency {
+        let (budget, purchase) = if self.draft_purchase {
+            (None, budget)
+        } else {
+            (budget, None)
+        };
+        if deck.budget_cents != budget
+            || deck.purchase_cents != purchase
+            || deck.currency != currency
+        {
             self.edit(|deck, _| {
                 deck.budget_cents = budget;
+                deck.purchase_cents = purchase;
                 deck.currency = currency;
                 Ok(())
             });
@@ -85,8 +119,10 @@ impl Builder {
     pub(super) fn budget_strip(&self, i: usize, cx: &mut Context<Self>) -> Div {
         let deck = &self.decks[i];
         let currency = deck.currency;
-        let estimate = pricing::estimate(deck, &self.catalog);
-        let action = if deck.budget_cents.is_some() {
+        let missing = deck.purchase_cents.map(|_| self.inventory.missing(deck));
+        let estimate = pricing::estimate(missing.as_ref().unwrap_or(deck), &self.catalog);
+        let limit = deck.budget_cents.or(deck.purchase_cents);
+        let action = if limit.is_some() {
             "Edit budget"
         } else {
             "Set budget"
@@ -110,14 +146,20 @@ impl Builder {
                 )
             })
             .child(div().w_px().h(px(16.)).bg(rgb(LINE)))
-            .child(sub().child("Budget"))
+            .child(sub().child(if missing.is_some() {
+                "To buy"
+            } else {
+                "Budget"
+            }))
             .child(
-                deck.budget_cents
+                limit
                     .map(|limit| currency.format(limit))
                     .unwrap_or_else(|| "Unlimited".into()),
             )
-            .child(match deck.budget_cents {
-                Some(limit) => budget_progress(currency, estimate, limit),
+            .child(match limit {
+                Some(limit) => {
+                    budget_progress(currency, estimate, limit, Some(self.motion.budget()))
+                }
                 None => row()
                     .flex_1()
                     .justify_end()
@@ -199,6 +241,11 @@ impl Builder {
             currency,
             ..self.decks[i].clone()
         };
+        let deck = if self.draft_purchase {
+            self.inventory.missing(&deck)
+        } else {
+            deck
+        };
         let estimate = pricing::estimate(&deck, &self.catalog);
         let target = pricing::parse_budget(&self.budget_input.read(cx).value());
         let mut fields = row().gap_2().child(
@@ -226,7 +273,7 @@ impl Builder {
             .gap_3()
             .child(estimated_cost(currency, estimate))
             .child(match target {
-                Ok(Some(limit)) => budget_progress(currency, estimate, limit),
+                Ok(Some(limit)) => budget_progress(currency, estimate, limit, None),
                 Ok(None) => row().flex_1().justify_end().child(sub().child("Unlimited")),
                 Err(error) => sub().flex_1().text_color(rgb(RED)).child(error),
             });
@@ -241,8 +288,8 @@ impl Builder {
                     .child(
                         row()
                             .justify_between()
-                            .child(label().child("TOTAL BUDGET"))
-                            .child(sub().child("Leave blank for no limit.")),
+                            .child(self.budget_scope(cx))
+                            .child(sub().child("Blank clears limit.")),
                     )
                     .child(fields),
             )

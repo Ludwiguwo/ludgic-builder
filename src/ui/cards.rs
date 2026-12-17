@@ -58,6 +58,7 @@ impl Builder {
                         s.message = None;
                     } else {
                         s.market = currency;
+                        s.reset_results();
                         s.refresh_starters(cx);
                     }
                     cx.notify();
@@ -73,6 +74,18 @@ impl Builder {
         width: f32,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.projected_scan(card, large, back, width, 1., cx)
+    }
+
+    pub(super) fn projected_scan(
+        &self,
+        card: &Card,
+        large: bool,
+        back: bool,
+        width: f32,
+        projected: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let size = if large {
             PictureSize::Normal
         } else {
@@ -85,11 +98,11 @@ impl Builder {
         };
         let image = self.pictures.borrow_mut().get(id, back, size, cx);
         let height = width * 1.396;
-        let radius = px(width * 0.055);
+        let radius = px(width * 0.055 * projected);
         let box_ = col()
             .relative()
             .flex_none()
-            .w(px(width))
+            .w(px(width * projected))
             .h(px(height))
             .rounded(radius)
             .bg(rgb(BG))
@@ -100,16 +113,21 @@ impl Builder {
             Some(data) => box_.child(
                 img(data)
                     .size_full()
-                    .object_fit(ObjectFit::Contain)
+                    .object_fit(if projected < 1. {
+                        ObjectFit::Fill
+                    } else {
+                        ObjectFit::Contain
+                    })
+                    .opacity(0.56 + 0.44 * projected)
                     .rounded(radius),
             ),
             None => box_
                 .gap_2()
                 .child(icon("cards", width.min(30.) * 0.75, MUTED))
-                .when(width >= 100., |d| {
+                .when(width * projected >= 100., |d| {
                     d.child(sub().text_center().px_2().child(card.name.clone()))
                 })
-                .when(large && width > 200., |d| {
+                .when(large && width * projected > 200., |d| {
                     d.child(
                         sub()
                             .text_center()
@@ -129,6 +147,8 @@ impl Builder {
     ) -> Stateful<Div> {
         let name = card.name.clone();
         let card_width = (width - 22.).min(193.);
+        let key = card.image_id.clone();
+        let focus = self.motion.hover(&key);
         col()
             .id(SharedString::from(card.image_id.clone()))
             .items_center()
@@ -140,7 +160,14 @@ impl Builder {
             .gap_2()
             .cursor_pointer()
             .hover(|d| d.bg(rgb(GLOW)))
-            .child(self.scan(card, high_res, false, card_width, cx))
+            .on_hover(cx.listener(move |s, over, _, cx| {
+                s.motion.highlight(&key, *over);
+                cx.notify();
+            }))
+            .child(
+                self.scan(card, high_res, false, card_width, cx)
+                    .top(px(-3. * focus)),
+            )
             .child(
                 col()
                     .w(px(card_width))

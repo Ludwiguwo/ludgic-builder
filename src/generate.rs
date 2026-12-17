@@ -13,6 +13,20 @@ const BASICS: [&str; 6] = ["Plains", "Island", "Swamp", "Mountain", "Forest", "W
 
 /// The builder works on a private copy. Only a fully priced, legal list can be returned.
 pub fn complete(deck: &Deck, catalog: &Catalog) -> Result<Deck, String> {
+    complete_with_inventory(deck, catalog, None)
+}
+
+/// Use marginal acquisition cost while picking individual copies. The stored
+/// market quote stays intact, even when only some copies of a basic are owned.
+pub fn complete_with_inventory(
+    deck: &Deck,
+    catalog: &Catalog,
+    inventory: Option<&crate::collection::Inventory>,
+) -> Result<Deck, String> {
+    let cost = |deck: &Deck| match inventory {
+        Some(stock) => estimate(&stock.missing(deck), catalog),
+        None => estimate(deck, catalog),
+    };
     let budget = deck
         .budget_cents
         .ok_or("Set a total budget before generating a deck.")?;
@@ -61,7 +75,7 @@ pub fn complete(deck: &Deck, catalog: &Catalog) -> Result<Deck, String> {
         }
     }
 
-    let mut current = estimate(deck, catalog).known_cents;
+    let mut current = cost(deck).known_cents;
     if current > budget {
         return Err(format!(
             "Your current cards already cost {}. Raise the budget or choose cheaper cards.",
@@ -100,21 +114,29 @@ pub fn complete(deck: &Deck, catalog: &Catalog) -> Result<Deck, String> {
         }
         // EDHREC order is a tiebreaker across plans, with diminishing returns
         // so cheap, less popular synergy pieces can displace generic staples.
+        let available = inventory.map_or(0, |stock| {
+            stock
+                .cards()
+                .get(&card.name)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(deck.cards.get(&card.name).copied().unwrap_or(0))
+        });
         let popularity = 75 - 5 * (rank + 1).ilog2() as i32;
         if is_land(card) {
             if need_lands == 0 || !usable_source(card, leader) {
                 continue;
             }
             let copies = if basic { need_lands } else { 1 };
-            sources.extend(std::iter::repeat_n(
+            sources.extend((0..copies).map(|i| {
+                let owned = i < available as usize;
                 Choice {
                     card,
-                    cents,
-                    score: popularity,
+                    cents: if owned { 0 } else { cents },
+                    score: popularity + if owned { 32 } else { 0 },
                     detail: basic,
-                },
-                copies,
-            ));
+                }
+            }));
         } else if need_spells > 0 {
             // The generic mana symbol in a normal cost can be paid by any
             // source, but an explicit {C} requires colorless mana.
@@ -125,8 +147,8 @@ pub fn complete(deck: &Deck, catalog: &Catalog) -> Result<Deck, String> {
             let detail = Spell::new(card, &text);
             spells.push(Choice {
                 card,
-                cents,
-                score: popularity + plan.affinity(card, &text),
+                cents: if available > 0 { 0 } else { cents },
+                score: popularity + plan.affinity(card, &text) + if available > 0 { 55 } else { 0 },
                 detail,
             });
         }
@@ -197,7 +219,7 @@ pub fn complete(deck: &Deck, catalog: &Catalog) -> Result<Deck, String> {
     if let Some(issue) = result.issues(catalog).into_iter().next() {
         return Err(issue);
     }
-    let final_price = estimate(&result, catalog);
+    let final_price = cost(&result);
     if final_price.missing > 0 || final_price.known_cents > budget {
         return Err("Unable to price a complete deck within this budget.".into());
     }

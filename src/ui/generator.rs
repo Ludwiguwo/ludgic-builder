@@ -22,7 +22,8 @@ impl Builder {
         cx: &mut Context<Self>,
     ) {
         let draft = source.map(|i| &self.decks[i]);
-        let budget = draft.and_then(|d| d.budget_cents);
+        let budget = draft.and_then(|d| d.budget_cents.or(d.purchase_cents));
+        self.draft_purchase = draft.is_some_and(|d| d.purchase_cents.is_some());
         let leader = draft
             .filter(|d| !d.commander.is_empty())
             .map(|d| d.commander.clone());
@@ -64,7 +65,7 @@ impl Builder {
         self.message = None;
         let budget = pricing::parse_budget(&self.budget_input.read(cx).value());
         let amount = match budget {
-            Ok(Some(limit)) if limit > 0 => limit,
+            Ok(Some(limit)) if limit > 0 || self.draft_purchase => limit,
             Ok(_) => {
                 self.message = Some("Enter a total budget above zero.".into());
                 cx.notify();
@@ -86,6 +87,7 @@ impl Builder {
             .map(|i| self.decks[i].clone())
             .unwrap_or_default();
         draft.budget_cents = Some(amount);
+        draft.purchase_cents = None;
         draft.currency = self.draft_currency;
         draft.commander = form.leader.clone().unwrap_or_default();
         let variant = self.build_variant;
@@ -97,9 +99,14 @@ impl Builder {
         w.focus(&self.focus);
         cx.notify();
         let catalog = self.catalog.clone();
-        let job = cx
-            .background_executor()
-            .spawn(async move { crate::autobuild::build(&draft, &catalog, variant) });
+        let inventory = self.draft_purchase.then(|| self.inventory.clone());
+        let job = cx.background_executor().spawn(async move {
+            if let Some(inventory) = inventory {
+                crate::autobuild::build_with_inventory(&draft, &catalog, variant, Some(&inventory))
+            } else {
+                crate::autobuild::build(&draft, &catalog, variant)
+            }
+        });
         cx.spawn(async move |view, cx| {
             let result = job.await;
             let _ = view.update(cx, |s, cx| {
@@ -127,7 +134,8 @@ impl Builder {
         let Stage::Preview(deck) = &form.stage else {
             return;
         };
-        let total = pricing::estimate(deck, &self.catalog);
+        let missing = self.draft_purchase.then(|| self.inventory.missing(deck));
+        let total = pricing::estimate(missing.as_ref().unwrap_or(deck), &self.catalog);
         if total.missing > 0
             || deck.budget_cents.is_none_or(|b| total.known_cents > b)
             || !deck.issues(&self.catalog).is_empty()
@@ -137,7 +145,10 @@ impl Builder {
             cx.notify();
             return;
         }
-        let deck = deck.as_ref().clone();
+        let mut deck = deck.as_ref().clone();
+        if self.draft_purchase {
+            deck.purchase_cents = deck.budget_cents.take();
+        }
         if let Some(i) = form.source {
             if self.page != Page::Edit(i) {
                 return;
@@ -194,7 +205,7 @@ impl Builder {
                         "Build a complete 100-card list, including your commander and lands.".into()
                     }
                 }))
-                .child(label().child("TOTAL BUDGET"))
+                .child(self.budget_scope(cx))
                 .child(
                     row()
                         .gap_3()
@@ -264,7 +275,7 @@ impl Builder {
                 .id("leader-hits")
                 .overflow_y_scroll()
                 .h(
-                    (height - px(if self.message.is_some() { 377. } else { 312. }))
+                    (height - px(if self.message.is_some() { 393. } else { 328. }))
                         .clamp(px(68.), px(205.)),
                 )
                 .when(results.is_empty(), |d| {
@@ -360,21 +371,44 @@ impl Builder {
             .get(&deck.commander)
             .expect("validated commander");
         let currency = deck.currency;
-        let cost_total = pricing::estimate(deck, &self.catalog).known_cents;
+        let missing = self.draft_purchase.then(|| self.inventory.missing(deck));
+        let cost_total =
+            pricing::estimate(missing.as_ref().unwrap_or(deck), &self.catalog).known_cents;
         let budget = deck.budget_cents.expect("validated generation budget");
+        let (status_icon, status_color) = if cost_total > budget {
+            ("triangle-alert", RED)
+        } else {
+            ("circle-check", GREEN)
+        };
+        let owned_leader = missing.as_ref().is_some_and(|p| p.commander.is_empty());
         let stats = deck.stats(&self.catalog);
-        let mut lines: Vec<_> = deck.cards.iter().map(|(n, q)| (n.clone(), *q)).collect();
-        lines.sort_by_key(|(name, _)| self.catalog.get(name).is_some_and(crate::deck::is_land));
+        let mut lines: Vec<_> = deck
+            .cards
+            .iter()
+            .map(|(name, &qty)| {
+                let buy = missing.as_ref().map_or(qty, |p| {
+                    let canonical = self.catalog.get(name).expect("validated card");
+                    p.cards.get(&canonical.name).copied().unwrap_or(0)
+                });
+                (name.clone(), qty, buy)
+            })
+            .collect();
+        lines.sort_by_key(|(name, _, _)| self.catalog.get(name).is_some_and(crate::deck::is_land));
         let list = uniform_list(
             "generated-list",
             lines.len(),
             cx.processor(move |s, range: std::ops::Range<usize>, _, cx| -> Vec<Div> {
                 range
                     .map(|i| {
-                        let (name, qty) = &lines[i];
+                        let (name, qty, buy) = &lines[i];
                         let card = s.catalog.get(name).expect("validated card");
                         let inspect = name.clone();
-                        let subtotal = u64::from(currency.price(card).unwrap()) * u64::from(*qty);
+                        let subtotal = u64::from(currency.price(card).unwrap()) * u64::from(*buy);
+                        let detail = if *buy > 0 && buy < qty {
+                            format!("Buy {buy} of {qty}  ·  {}", card.type_line)
+                        } else {
+                            card.type_line.clone()
+                        };
                         row().w_full().h(px(58.)).child(
                             row()
                                 .id(("inspect-generated", i))
@@ -392,15 +426,19 @@ impl Builder {
                                         .min_w_0()
                                         .flex_1()
                                         .child(div().truncate().child(name.clone()))
-                                        .child(sub().truncate().child(card.type_line.clone())),
+                                        .child(sub().truncate().child(detail)),
                                 )
                                 .child(cost(card))
                                 .child(
                                     sub()
                                         .w(px(82.))
                                         .text_right()
-                                        .text_color(rgb(GOLD))
-                                        .child(currency.format(subtotal)),
+                                        .text_color(rgb(if *buy == 0 { GREEN } else { GOLD }))
+                                        .child(if *buy == 0 {
+                                            "Owned".into()
+                                        } else {
+                                            currency.format(subtotal)
+                                        }),
                                 )
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     s.inspect(inspect.clone(), w, cx)
@@ -443,8 +481,12 @@ impl Builder {
                     )
                     .child(
                         sub()
-                            .text_color(rgb(GOLD))
-                            .child(cards::quote(leader, currency)),
+                            .text_color(rgb(if owned_leader { GREEN } else { GOLD }))
+                            .child(if owned_leader {
+                                "Owned".into()
+                            } else {
+                                cards::quote(leader, currency)
+                            }),
                     )
                     .on_click(cx.listener(move |s, _, w, cx| s.inspect(name.clone(), w, cx))),
             )
@@ -454,23 +496,44 @@ impl Builder {
                     .p_3()
                     .rounded_md()
                     .bg(rgb(PANEL))
-                    .child(icon("circle-check", 18., GREEN))
+                    .child(icon(status_icon, 18., status_color))
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(currency.format(cost_total)),
                     )
-                    .child(sub().child(format!("of {} budget", currency.format(budget))))
+                    .child(sub().child(format!(
+                        "of {} {}",
+                        currency.format(budget),
+                        if self.draft_purchase {
+                            "to buy"
+                        } else {
+                            "budget"
+                        }
+                    )))
                     .child(space())
-                    .child(sub().text_color(rgb(GREEN)).child(format!(
-                        "{} remaining",
-                        currency.format(budget.saturating_sub(cost_total))
+                    .child(sub().text_color(rgb(status_color)).child(format!(
+                        "{} {}",
+                        currency.format(budget.abs_diff(cost_total)),
+                        if cost_total > budget {
+                            "over"
+                        } else {
+                            "remaining"
+                        }
                     ))),
             )
             .child(
                 row()
                     .justify_between()
-                    .child(label().child("MAIN DECK"))
+                    .child(label().child(if let Some(purchases) = &missing {
+                        format!(
+                            "{} TO BUY   ·   FULL VALUE {}",
+                            purchases.count(),
+                            cards::total_label(deck, &self.catalog)
+                        )
+                    } else {
+                        "MAIN DECK".into()
+                    }))
                     .child(sub().child(format!(
                         "{}  ·  {}",
                         currency.source(),
@@ -493,7 +556,7 @@ impl Builder {
                             },
                         )),
                     )
-                    .when(form.leader.is_none(), |d| {
+                    .when(form.leader.is_none() && cost_total <= budget, |d| {
                         d.child(
                             button("vary", "Try another", "replace", false)
                                 .on_click(cx.listener(|s, _, w, cx| s.run_generator(w, cx))),
@@ -503,7 +566,9 @@ impl Builder {
                     .child(
                         button(
                             "keep",
-                            if form.source.is_some() {
+                            if cost_total > budget {
+                                "Regenerate"
+                            } else if form.source.is_some() {
                                 "Apply to deck"
                             } else {
                                 "Save deck"
@@ -511,7 +576,13 @@ impl Builder {
                             "check",
                             true,
                         )
-                        .on_click(cx.listener(|s, _, w, cx| s.keep_generated(w, cx))),
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if cost_total > budget {
+                                s.run_generator(w, cx);
+                            } else {
+                                s.keep_generated(w, cx);
+                            }
+                        })),
                     ),
             )
     }
