@@ -1,9 +1,15 @@
 use super::*;
 
-const BATCH: usize = 40;
+const BATCH: usize = 60;
 
 impl Builder {
-    pub(super) fn library(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn library(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let width = f32::from(window.viewport_size().width) - 112.;
+        let columns = if self.gallery {
+            (width / 182.).floor().max(3.) as usize
+        } else {
+            1
+        };
         let count = self.catalog.cards().len();
         col()
             .flex_1()
@@ -17,16 +23,28 @@ impl Builder {
                     .child(serif(32.).child("Card library"))
                     .child(sub().child(format!("{},{:03} cards", count / 1000, count % 1000)))
                     .child(space())
+                    .child(self.market_toggle(false, cx))
                     .child(sub().child("Color identity"))
                     .child(self.filters(cx)),
             )
-            .child(panel().flex_1().child(self.search(None, cx)))
+            .child(
+                panel()
+                    .flex_1()
+                    .child(self.search(None, columns, width, cx)),
+            )
     }
 
-    fn search(&self, deck: Option<&Deck>, cx: &mut Context<Self>) -> Div {
+    fn search(
+        &self,
+        deck: Option<&Deck>,
+        columns: usize,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let query = self.query.read(cx).value();
         let choosing = deck.is_some() && self.pane == Pane::Commander;
         let leader = deck.and_then(|d| self.catalog.get(&d.commander));
+        let available = deck.and_then(|d| pricing::BudgetFilter::new(d, &self.catalog, choosing));
         let list: Vec<_> = self
             .catalog
             .search(&query, choosing || self.leaders_only)
@@ -34,18 +52,60 @@ impl Builder {
             .filter(|card| {
                 choosing || leader.is_none_or(|l| card.colors.chars().all(|c| l.colors.contains(c)))
             })
+            .filter(|card| {
+                !self.affordable || available.as_ref().is_none_or(|filter| filter.allows(card))
+            })
             .skip(self.batch * BATCH)
             .take(BATCH + 1)
             .collect();
-        let mut results = col()
-            .id("catalog-results")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.results_scroll);
-        for (i, card) in list.iter().take(BATCH).enumerate() {
-            results = results.child(self.result(i, card, None, deck, choosing, cx));
-        }
+        let has_next = list.len() > BATCH;
+        let names: Vec<_> = list
+            .into_iter()
+            .take(BATCH)
+            .map(|c| c.name.clone())
+            .collect();
+        let empty = names.is_empty();
+        let gallery = deck.is_none() && self.gallery;
+        let results = uniform_list(
+            "catalog-results",
+            names.len().div_ceil(columns),
+            cx.processor(
+                move |s, range: std::ops::Range<usize>, window, cx| -> Vec<Div> {
+                    // Keep all visible scans below the full-resolution image cache limit.
+                    let high_res = columns
+                        * (1 + (f32::from(window.viewport_size().height) / 300.).ceil() as usize)
+                        <= 24;
+                    range
+                        .map(|index| {
+                            let start = index * columns;
+                            if gallery {
+                                let end = (start + columns).min(names.len());
+                                let cards = names[start..end].iter().map(|name| {
+                                    s.gallery_item(
+                                        s.catalog.get(name).unwrap(),
+                                        width / columns as f32,
+                                        high_res,
+                                        cx,
+                                    )
+                                });
+                                row()
+                                    .w_full()
+                                    .px_2()
+                                    .py_2()
+                                    .children(cards)
+                                    .children((end - start..columns).map(|_| space()))
+                            } else {
+                                s.result(index, s.catalog.get(&names[start]).unwrap(), None, cx)
+                            }
+                        })
+                        .collect()
+                },
+            ),
+        )
+        .track_scroll(self.results_scroll.clone())
+        .flex_1()
+        .min_h_0()
+        .w_full();
         let page = self.batch;
         col()
             .flex_1()
@@ -62,8 +122,35 @@ impl Builder {
                                 .prefix(icon("search", 16., MUTED)),
                         ),
                     )
+                    .when(available.is_some(), |d| {
+                        d.child(
+                            tab("affordable", "Within budget", self.affordable).on_click(
+                                cx.listener(|s, _, _, cx| {
+                                    s.affordable = !s.affordable;
+                                    s.reset_results();
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    })
                     .when(deck.is_none(), |d| {
                         d.child(
+                            tab("gallery", "Gallery", self.gallery).on_click(cx.listener(
+                                |s, _, _, cx| {
+                                    s.gallery = true;
+                                    s.reset_results();
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(tab("rows", "Details", !self.gallery).on_click(cx.listener(
+                            |s, _, _, cx| {
+                                s.gallery = false;
+                                s.reset_results();
+                                cx.notify();
+                            },
+                        )))
+                        .child(
                             tab("leaders", "Commanders only", self.leaders_only).on_click(
                                 cx.listener(|s, _, _, cx| {
                                     s.leaders_only = !s.leaders_only;
@@ -75,14 +162,15 @@ impl Builder {
                     }),
             )
             .child(divider())
-            .child(results.when(list.is_empty(), |d| {
+            .when(empty, |d| {
                 d.child(
                     sub()
                         .p_5()
-                        .child("No matching cards. Try another name or rules term."),
+                        .child("No matching cards. Try another name or adjust your filters."),
                 )
-            }))
-            .when(page > 0 || list.len() > BATCH, |d| {
+            })
+            .when(!empty, |d| d.child(results))
+            .when(page > 0 || has_next, |d| {
                 d.child(
                     row()
                         .h(px(45.))
@@ -102,7 +190,7 @@ impl Builder {
                                 },
                             )))
                         })
-                        .when(list.len() > BATCH, |d| {
+                        .when(has_next, |d| {
                             d.child(tab("next", "Next", false).on_click(cx.listener(
                                 move |s, _, _, cx| {
                                     s.reset_results();
@@ -115,97 +203,17 @@ impl Builder {
             })
     }
 
-    fn result(
-        &self,
-        i: usize,
-        card: &Card,
-        reason: Option<&str>,
-        deck: Option<&Deck>,
-        choosing: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let name = card.name.clone();
-        let inspect = name.clone();
-        let subtitle = reason.unwrap_or(&card.type_line).to_owned();
-        let mut line = row()
-            .w_full()
-            .h(px(64.))
-            .flex_none()
-            .px_3()
-            .gap_2()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(
-                row()
-                    .id(("detail", i))
-                    .gap_3()
-                    .min_w_0()
-                    .flex_1()
-                    .h_full()
-                    .cursor_pointer()
-                    .rounded_md()
-                    .px_2()
-                    .hover(|d| d.bg(rgb(GLOW)))
-                    .child(
-                        col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(name.clone()),
-                            )
-                            .child(
-                                sub()
-                                    .truncate()
-                                    .when(reason.is_some(), |d| d.text_color(rgb(GOLD)))
-                                    .child(subtitle),
-                            ),
-                    )
-                    .child(cost(card))
-                    .when(deck.is_none(), |d| {
-                        d.child(div().w(px(144.)).pl_6().child(mana(&card.colors, 17.)))
-                            .child(icon("chevron-right", 16., MUTED))
-                    })
-                    .on_click(cx.listener(move |s, _, w, cx| s.inspect(inspect.clone(), w, cx))),
-            );
-        if let Some(deck) = deck {
-            if choosing {
-                line = line.child(
-                    tab(("lead", i), "Choose", true)
-                        .on_click(cx.listener(move |s, _, w, cx| s.choose(name.clone(), w, cx))),
-                );
-            } else if deck.count() == 100
-                && !deck.cards.contains_key(&name)
-                && deck.commander != name
-            {
-                line =
-                    line.child(tab(("swap", i), "Swap", true).on_click(
-                        cx.listener(move |s, _, w, cx| s.swap_dialog(name.clone(), w, cx)),
-                    ));
-            } else {
-                let quantity = deck.cards.get(&name).copied().unwrap_or_default();
-                if quantity > 0 {
-                    line = line.child(sub().child(format!("{quantity}×")));
-                }
-                line = line.child(tool(("add", i), "plus").on_click(cx.listener(
-                    move |s, _, _, cx| {
-                        s.add(&name);
-                        cx.notify();
-                    },
-                )));
-            }
-        }
-        line
-    }
-
     fn suggestions(&self, deck: &Deck, cx: &mut Context<Self>) -> Div {
-        let header = if deck.count() >= 100 {
-            "Choose Swap to replace a card and stay at 100."
-        } else if deck.commander.is_empty() {
+        let header = if deck.commander.is_empty() {
             "Choose a commander to see suggestions."
+        } else if self.picks.is_empty() && deck.budget_cents.is_some() {
+            "No priced suggestions fit. Adjust your budget or remove a card."
+        } else if self.picks.iter().any(|p| p.replace.is_some()) {
+            "Swap a card to lower the estimated cost. Review the new total first."
+        } else if deck.count() >= 100 {
+            "Choose Swap to replace a card and stay at 100."
+        } else if deck.budget_cents.is_some() {
+            "Prioritizing cards that leave room for the rest of the deck."
         } else {
             "Based on your commander, strategy and missing roles."
         };
@@ -215,15 +223,21 @@ impl Builder {
             .child(sub().px_5().py_3().child(header))
             .child(divider())
             .child(
-                col()
-                    .id("picks")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .children(self.picks.iter().enumerate().filter_map(|(i, p)| {
-                        let card = self.catalog.get(&p.name)?;
-                        Some(self.result(i, card, Some(&p.reason), Some(deck), false, cx))
-                    })),
+                uniform_list(
+                    "picks",
+                    self.picks.len(),
+                    cx.processor(|s, range: std::ops::Range<usize>, _, cx| -> Vec<Div> {
+                        range
+                            .map(|i| {
+                                let p = &s.picks[i];
+                                s.result(i, s.catalog.get(&p.name).unwrap(), Some(p), cx)
+                            })
+                            .collect()
+                    }),
+                )
+                .w_full()
+                .flex_1()
+                .min_h_0(),
             )
     }
 
@@ -255,98 +269,122 @@ impl Builder {
                 .or_insert_with(Vec::new)
                 .push((name, quantity, card));
         }
-        let mut scroll = col()
-            .id("mainboard")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px_3()
-            .pb_4();
         if groups.is_empty() {
-            scroll = scroll.child(
-                col()
-                    .p_6()
-                    .gap_2()
-                    .child(serif(21.).child("Your deck is empty"))
-                    .child(sub().child(
-                        "Choose a commander, then use + to add cards from search or suggestions.",
-                    )),
-            );
+            return col()
+                .p_6()
+                .gap_2()
+                .child(serif(21.).child("Your deck is empty"))
+                .child(sub().child(
+                    "Choose a commander, then use + to add cards from search or suggestions.",
+                ));
         }
-        let mut id = 0usize;
-        for (kind, entries) in groups {
-            let count = entries
+        let mut entries = vec![];
+        for (kind, group) in groups {
+            let count = group
                 .iter()
-                .fold(0u32, |total, (_, n, _)| total.saturating_add(*n));
-            scroll = scroll.child(
-                row()
-                    .flex_none()
-                    .h(px(38.))
-                    .px_2()
-                    .gap_2()
-                    .child(label().child(kind.to_uppercase()))
-                    .child(sub().child(count.to_string()))
-                    .child(div().flex_1().h_px().bg(rgb(LINE))),
-            );
-            for (name, qty, card) in entries {
-                id += 1;
-                let remove = name.clone();
-                let add = name.clone();
-                let inspect = name.clone();
-                let invalid = card.is_none_or(|card| {
-                    self.catalog
-                        .get(&deck.commander)
-                        .is_some_and(|l| !card.colors.chars().all(|c| l.colors.contains(c)))
-                });
-                scroll = scroll.child(
-                    row()
-                        .flex_none()
-                        .h(px(34.))
-                        .gap_1()
-                        .child(
-                            row()
-                                .id(("deck-card", id))
-                                .h_full()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_2()
-                                .px_2()
-                                .rounded_md()
-                                .when(card.is_some(), |d| {
-                                    d.cursor_pointer().hover(|d| d.bg(rgb(GLOW)))
-                                })
-                                .child(sub().w(px(25.)).child(format!("{qty}×")))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .flex_1()
-                                        .when(invalid, |d| d.text_color(rgb(RED)))
-                                        .child(name.clone()),
-                                )
-                                .when_some(card, |d, c| d.child(cost(c)))
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    s.inspect(inspect.clone(), w, cx)
-                                })),
-                        )
-                        .child(tool(("minus", id), "minus").on_click(cx.listener(
-                            move |s, _, _, cx| {
-                                s.edit(|deck, _| {
-                                    deck.remove(&remove);
-                                    Ok(())
-                                });
-                                cx.notify();
-                            },
-                        )))
-                        .child(tool(("plus", id), "plus").on_click(cx.listener(
-                            move |s, _, _, cx| {
-                                s.add(&add);
-                                cx.notify();
-                            },
-                        ))),
-                );
+                .fold(0u32, |acc, (_, n, _)| acc.saturating_add(*n));
+            entries.push((kind.to_uppercase(), count, true));
+            for (name, qty, _) in group {
+                entries.push((name.clone(), qty, false));
             }
         }
-        col().flex_1().min_h_0().child(scroll)
+        col().flex_1().min_h_0().child(
+            uniform_list(
+                "mainboard",
+                entries.len(),
+                cx.processor(move |s, range: std::ops::Range<usize>, _, cx| -> Vec<Div> {
+                    range
+                        .map(|id| {
+                            let (name, qty, header) = &entries[id];
+                            let line = row()
+                                .w_full()
+                                .h(px(60.))
+                                .px_3()
+                                .gap_1()
+                                .border_b_1()
+                                .border_color(rgb(LINE));
+                            if *header {
+                                return line
+                                    .gap_2()
+                                    .bg(rgb(BG))
+                                    .child(label().child(name.clone()))
+                                    .child(sub().child(qty.to_string()));
+                            }
+                            let card = s.catalog.get(name);
+                            let remove = name.clone();
+                            let add = name.clone();
+                            let inspect = name.clone();
+                            let invalid = card.is_none_or(|card| match s.page {
+                                Page::Edit(i) => {
+                                    s.catalog.get(&s.decks[i].commander).is_some_and(|l| {
+                                        !card.colors.chars().all(|c| l.colors.contains(c))
+                                    })
+                                }
+                                _ => false,
+                            });
+                            let currency = s.currency();
+                            let subtotal = card
+                                .and_then(|c| currency.price(c))
+                                .map(|n| currency.format(n as u64 * u64::from(*qty)))
+                                .unwrap_or_else(|| "Unpriced".into());
+                            line.child(
+                                row()
+                                    .id(("deck-card", id))
+                                    .h_full()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .rounded_md()
+                                    .when(card.is_some(), |d| {
+                                        d.cursor_pointer().hover(|d| d.bg(rgb(GLOW)))
+                                    })
+                                    .when_some(card, |d, c| {
+                                        d.child(s.scan(c, false, false, 34., cx))
+                                    })
+                                    .child(sub().child(format!("{qty}×")))
+                                    .child(
+                                        col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .when(invalid, |d| d.text_color(rgb(RED)))
+                                                    .child(name.clone()),
+                                            )
+                                            .when_some(card, |d, c| d.child(cost(c))),
+                                    )
+                                    .child(sub().text_color(rgb(GOLD)).child(subtotal))
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        s.inspect(inspect.clone(), w, cx)
+                                    })),
+                            )
+                            .child(tool(("minus", id), "minus").on_click(cx.listener(
+                                move |s, _, _, cx| {
+                                    s.edit(|deck, _| {
+                                        deck.remove(&remove);
+                                        Ok(())
+                                    });
+                                    cx.notify();
+                                },
+                            )))
+                            .child(
+                                tool(("plus", id), "plus").on_click(cx.listener(
+                                    move |s, _, _, cx| {
+                                        s.add(&add);
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        })
+                        .collect()
+                }),
+            )
+            .w_full()
+            .flex_1()
+            .min_h_0(),
+        )
     }
 
     fn stats(&self, deck: &Deck, issues: &[String]) -> Div {
@@ -412,7 +450,7 @@ impl Builder {
             );
         }
         let tools = match self.pane {
-            Pane::Search | Pane::Commander => self.search(Some(deck), cx),
+            Pane::Search | Pane::Commander => self.search(Some(deck), 1, 0., cx),
             Pane::Picks => self.suggestions(deck, cx),
             Pane::Stats => self.stats(deck, &issues),
         };
@@ -445,6 +483,7 @@ impl Builder {
                             if let Some(prev) = s.previous.pop() {
                                 s.decks[i] = prev;
                                 s.picks = s.decks[i].suggestions(&s.catalog);
+                                s.reset_results();
                                 s.save();
                                 s.message = None;
                                 if s.decks[i].commander.is_empty() {
@@ -487,7 +526,8 @@ impl Builder {
                     .py_4()
                     .bg(rgb(PANEL))
                     .flex_none()
-                    .child(icon("crown", 24., GOLD))
+                    .when(leader.is_none(), |d| d.child(icon("crown", 24., GOLD)))
+                    .when_some(leader, |d, c| d.child(self.scan(c, false, false, 42., cx)))
                     .child(
                         col()
                             .id("leader-info")
@@ -500,7 +540,18 @@ impl Builder {
                             } else {
                                 name.clone()
                             }))
-                            .child(mana(leader.map_or("", |c| c.colors.as_str()), 17.))
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(mana(leader.map_or("", |c| c.colors.as_str()), 17.))
+                                    .when_some(leader, |d, c| {
+                                        d.child(
+                                            sub()
+                                                .text_color(rgb(GOLD))
+                                                .child(cards::quote(c, deck.currency)),
+                                        )
+                                    }),
+                            )
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 if name.is_empty() {
                                     s.pane = Pane::Commander;
@@ -560,16 +611,24 @@ impl Builder {
                 ),
             )
             .child(self.mainboard(deck, cx));
-        col().flex_1().min_h_0().p_6().gap_4().child(title).child(
-            row().flex_1().min_h_0().gap_5().child(left).child(
-                panel()
-                    .flex_1()
-                    .h_full()
-                    .min_w_0()
-                    .child(tabs)
-                    .child(divider())
-                    .child(tools),
-            ),
-        )
+        col()
+            .flex_1()
+            .min_h_0()
+            .px_6()
+            .py_4()
+            .gap_3()
+            .child(title)
+            .child(self.budget_strip(i, cx))
+            .child(
+                row().flex_1().min_h_0().gap_5().child(left).child(
+                    panel()
+                        .flex_1()
+                        .h_full()
+                        .min_w_0()
+                        .child(tabs)
+                        .child(divider())
+                        .child(tools),
+                ),
+            )
     }
 }

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{Card, Catalog};
+use crate::pricing::{Currency, estimate};
 use crate::recommended::RECIPES;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -11,6 +12,10 @@ pub struct Deck {
     pub name: String,
     pub commander: String,
     pub cards: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub budget_cents: Option<u64>,
+    #[serde(default)]
+    pub currency: Currency,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -25,6 +30,8 @@ pub struct Stats {
 pub struct Suggestion {
     pub name: String,
     pub reason: String,
+    /// Exact mainboard key to pass to Deck::swap for a suggested saving.
+    pub replace: Option<String>,
 }
 
 impl Suggestion {
@@ -32,6 +39,7 @@ impl Suggestion {
         Self {
             name: card.name.clone(),
             reason: reason.into(),
+            replace: None,
         }
     }
 }
@@ -46,12 +54,22 @@ fn is_land(card: &Card) -> bool {
         .any(|word| word == "Land")
 }
 
+// Ignore supertypes when matching a replacement. For example, a legendary
+// artifact creature can fill the same slot as another creature.
+fn main_type(card: &Card) -> &str {
+    front_type(card)
+        .split(" — ")
+        .next()
+        .and_then(|s| s.split_whitespace().next_back())
+        .unwrap_or_default()
+}
+
 fn in_identity(card: &Card, commander: &Card) -> bool {
     card.colors.chars().all(|c| commander.colors.contains(c))
 }
 
 // Oracle exceptions override singleton. They apply to the commander slot, too.
-fn copy_limit(card: &Card) -> u32 {
+pub(crate) fn copy_limit(card: &Card) -> u32 {
     if front_type(card).contains("Basic Land")
         || front_type(card).contains("Basic Snow Land")
         || card
@@ -345,6 +363,13 @@ struct Profile<'a> {
     theme: Option<&'static Theme>,
 }
 
+struct Cut<'a> {
+    name: &'a str,
+    card: &'a Card,
+    price: u32,
+    roles: [bool; ROLES.len()],
+}
+
 impl Deck {
     fn profile<'a>(&self, catalog: &'a Catalog, commander: &Card) -> Profile<'a> {
         let mut owned = HashSet::new();
@@ -399,6 +424,145 @@ impl Deck {
         let Some(commander) = catalog.get(&self.commander).filter(|c| c.commander) else {
             return vec![];
         };
+        let Some(budget) = self.budget_cents else {
+            return self.shortlist(catalog, commander, |_| true);
+        };
+        let total = estimate(self, catalog);
+        let room = budget.saturating_sub(total.known_cents);
+        let Some(slots) = 100_u32.checked_sub(self.count()) else {
+            return vec![]; // A single swap cannot fix an oversized import.
+        };
+        if slots > 0 && room > 0 {
+            // Reserve an equal share for each unknown price. Never silently treat
+            // an unpriced commander, mainboard card, or candidate as a free card.
+            let target = room / (u64::from(slots) + u64::from(total.missing));
+            let ceiling = room - target * u64::from(total.missing);
+            let priced = |card: &Card| self.currency.price(card).map(u64::from);
+            let mut picks = self.shortlist(catalog, commander, |card| {
+                priced(card).is_some_and(|cost| cost <= target)
+            });
+            if picks.len() < PICK_LIMIT && ceiling > target {
+                let mut extras = self.shortlist(catalog, commander, |card| {
+                    priced(card).is_some_and(|cost| cost > target && cost <= ceiling)
+                });
+                extras.sort_by_key(|pick| catalog.get(&pick.name).and_then(priced));
+                picks.extend(extras.into_iter().take(PICK_LIMIT - picks.len()));
+            }
+            if !picks.is_empty() {
+                let note = if total.missing > 0 {
+                    "Partial total".to_owned()
+                } else if target == 0 {
+                    "Above per-card target".to_owned()
+                } else {
+                    format!("{} target", self.currency.format(target))
+                };
+                for pick in &mut picks {
+                    pick.reason.push_str(&format!(" · {note}"));
+                }
+                return picks;
+            }
+        }
+        self.cheaper_swaps(catalog, commander)
+    }
+
+    fn cheaper_swaps(&self, catalog: &Catalog, commander: &Card) -> Vec<Suggestion> {
+        // Compare one copy at a time, keeping land count unchanged. Even if no
+        // single edit meets the budget, each offered swap reduces the known total.
+        let mut highest = [0; 2];
+        let mut cuts = Vec::new();
+        for (name, &count) in &self.cards {
+            let Some(card) = catalog.get(name) else {
+                continue;
+            };
+            let Some(price) = self.currency.price(card) else {
+                continue;
+            };
+            if count == 0 || price == 0 {
+                continue;
+            }
+            let max_price = &mut highest[usize::from(is_land(card))];
+            *max_price = (*max_price).max(price);
+            cuts.push(Cut {
+                name,
+                card,
+                price,
+                roles: roles(&card.text.to_ascii_lowercase()),
+            });
+        }
+        if cuts.is_empty() {
+            return vec![];
+        }
+        let cheaper = |card: &Card| {
+            self.currency
+                .price(card)
+                .is_some_and(|price| price < highest[usize::from(is_land(card))])
+        };
+        let mut options = self.shortlist(catalog, commander, cheaper);
+
+        // Full decks often already have enough lands for the normal ranking to
+        // omit them. Keep a low-cost land option for expensive mana bases.
+        if highest[1] > 0 {
+            for name in ["Plains", "Island", "Swamp", "Mountain", "Forest", "Wastes"] {
+                if let Some(card) = catalog.get(name)
+                    && card.colors.is_empty() == commander.colors.is_empty()
+                    && in_identity(card, commander)
+                    && cheaper(card)
+                {
+                    options.push(Suggestion::new(card, "Basic land"));
+                }
+            }
+        }
+        let mut swaps = vec![];
+        let mut used = HashSet::new();
+        for mut pick in options {
+            let Some(incoming) = catalog.get(&pick.name) else {
+                continue;
+            };
+            let Some(price) = self.currency.price(incoming) else {
+                continue;
+            };
+            let incoming_roles = roles(&incoming.text.to_ascii_lowercase());
+            let priority = |cut: &Cut| {
+                let same_role = incoming_roles.iter().zip(&cut.roles).any(|(a, b)| *a && *b);
+                let same_type = main_type(cut.card) == main_type(incoming);
+                (same_role, same_type, !used.contains(cut.name), cut.price)
+            };
+            let cut = cuts
+                .iter()
+                .filter(|cut| {
+                    let out = cut.card;
+                    if cut.price <= price || is_land(out) != is_land(incoming) {
+                        return false;
+                    }
+                    // Keep a matching mana source for colored lands.
+                    !is_land(out)
+                        || out.colors.is_empty()
+                        || incoming.colors.chars().any(|c| out.colors.contains(c))
+                })
+                .max_by_key(|cut| priority(cut));
+            if let Some(cut) = cut {
+                let (same_role, same_type, _, _) = priority(cut);
+                let savings = u64::from(cut.price - price);
+                used.insert(cut.name);
+                pick.replace = Some(cut.name.to_owned());
+                pick.reason = format!("Save {} · {}", self.currency.format(savings), pick.reason);
+                swaps.push(((same_role || same_type, savings), pick));
+            }
+        }
+        swaps.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
+        swaps
+            .into_iter()
+            .take(PICK_LIMIT)
+            .map(|(_, pick)| pick)
+            .collect()
+    }
+
+    fn shortlist(
+        &self,
+        catalog: &Catalog,
+        commander: &Card,
+        eligible: impl Fn(&Card) -> bool,
+    ) -> Vec<Suggestion> {
         let Profile {
             mut owned,
             lands,
@@ -416,6 +580,7 @@ impl Deck {
             {
                 if !is_land(card)
                     && in_identity(card, commander)
+                    && eligible(card)
                     && owned.insert(card.name.as_str())
                 {
                     picks.push(Suggestion::new(card, format!("From {}", recipe.title)));
@@ -436,13 +601,21 @@ impl Deck {
         let mut synergies = vec![];
         let mut support: [Vec<&Card>; ROLES.len()] = Default::default();
         let mut fixing = vec![];
+        let playable = |card: &Card| {
+            in_identity(card, commander)
+                && (!commander.colors.is_empty()
+                    || !card.text.contains("commander's color identity"))
+        };
 
-        // Bound work for interactive editing. Skip lands that cannot make usable mana.
-        for card in catalog.cards().iter().take(CANDIDATE_LIMIT) {
-            if !in_identity(card, commander) || owned.contains(card.name.as_str()) {
-                continue;
-            }
-            if commander.colors.is_empty() && card.text.contains("commander's color identity") {
+        // Filter before limiting so inexpensive alternatives deep in the catalog
+        // can surface, even if the most popular cards exceed the target.
+        for card in catalog
+            .cards()
+            .iter()
+            .filter(|card| eligible(card))
+            .take(CANDIDATE_LIMIT)
+        {
+            if !playable(card) || owned.contains(card.name.as_str()) {
                 continue;
             }
             if is_land(card) {
@@ -503,6 +676,18 @@ impl Deck {
                 && let Some(card) = fixing.get(round)
             {
                 picks.push(Suggestion::new(card, "Mana base"));
+            }
+        }
+        // A tight price range may contain no popular cards with the desired
+        // mechanics. Look beyond the ranking window for other playable spells.
+        if picks.is_empty() && self.budget_cents.is_some() {
+            for card in catalog.cards().iter().filter(|c| eligible(c)) {
+                if !owned.contains(card.name.as_str()) && playable(card) && !is_land(card) {
+                    picks.push(Suggestion::new(card, "Budget option"));
+                    if picks.len() == 3 {
+                        break;
+                    }
+                }
             }
         }
         picks.truncate(PICK_LIMIT);
@@ -622,6 +807,82 @@ mod tests {
     }
 
     #[test]
+    fn budget_prefers_per_slot_cards_and_caps_each_addition_in_both_markets() {
+        let c = &Catalog::load();
+        let mut d = deck("The Ur-Dragon");
+        for currency in [Currency::Eur, Currency::Usd] {
+            d.currency = currency;
+            let total = estimate(&d, c);
+            let room = 99 * 25;
+            d.budget_cents = Some(total.known_cents + room);
+            let picks = d.suggestions(c);
+            assert!(!picks.is_empty());
+            assert!(picks.iter().any(
+                |pick| pick.reason.contains("Dragon") || pick.reason.contains("Reign of Fire")
+            ));
+            let mut above_target = false;
+            for pick in picks {
+                assert!(pick.replace.is_none());
+                let price = u64::from(currency.price(c.get(&pick.name).unwrap()).unwrap());
+                assert!(price <= room);
+                assert!(!above_target || price > 25);
+                above_target = price > 25;
+            }
+            d.budget_cents = Some(total.known_cents + 10);
+            for pick in d.suggestions(c) {
+                assert!(currency.price(c.get(&pick.name).unwrap()).unwrap() <= 10);
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_prices_are_reserved_for_and_never_used_for_savings() {
+        let c = &Catalog::load();
+        let mut d = deck("The Ur-Dragon");
+        d.cards.insert("Unlisted card".into(), 98);
+        let total = estimate(&d, c);
+        d.budget_cents = Some(total.known_cents + 99 * 50);
+        let picks = d.suggestions(c);
+        assert!(!picks.is_empty());
+        for pick in picks {
+            assert!(pick.reason.contains("Partial total"));
+            assert!(d.currency.price(c.get(&pick.name).unwrap()).unwrap() <= 50);
+        }
+        d.budget_cents = Some(0);
+        assert!(d.suggestions(c).is_empty());
+    }
+
+    #[test]
+    fn deeply_over_budget_drafts_and_full_decks_get_real_savings() {
+        let c = &Catalog::load();
+        let mut draft = deck("The Ur-Dragon");
+        draft.add(c.get("Old Gnawbone").unwrap(), c).unwrap();
+        for mut d in std::iter::once(draft).chain(RECIPES.iter().map(|recipe| recipe.deck())) {
+            d.budget_cents = Some(1);
+            let before = estimate(&d, c);
+            let picks = d.suggestions(c);
+            assert!(!picks.is_empty());
+            for pick in picks {
+                let mut next = d.clone();
+                let outgoing = pick.replace.as_deref().unwrap();
+                let incoming = c.get(&pick.name).unwrap();
+                assert_eq!(is_land(c.get(outgoing).unwrap()), is_land(incoming));
+                next.swap(outgoing, incoming, c).unwrap();
+                assert_eq!(next.count(), d.count());
+                assert_eq!(next.commander, d.commander);
+                if next.count() == 100 {
+                    assert!(next.issues(c).is_empty());
+                }
+                let after = estimate(&next, c);
+                assert_eq!(before.missing, after.missing);
+                assert!(after.known_cents < before.known_cents);
+                let savings = d.currency.format(before.known_cents - after.known_cents);
+                assert!(pick.reason.contains(&savings));
+            }
+        }
+    }
+
+    #[test]
     fn full_decks_still_get_distinct_playable_alternatives() {
         let c = &Catalog::load();
         for recipe in RECIPES {
@@ -630,6 +891,7 @@ mod tests {
             assert!(!picks.is_empty());
             let mut seen = HashSet::new();
             for s in &picks {
+                assert!(s.replace.is_none());
                 assert!(seen.insert(&s.name) && !d.cards.contains_key(&s.name));
                 assert!(!s.reason.is_empty());
                 assert_ne!(s.name, d.commander);

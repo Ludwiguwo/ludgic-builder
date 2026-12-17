@@ -1,5 +1,8 @@
+mod budget;
+mod cards;
 mod discover;
 mod editor;
+mod optimize;
 mod overlays;
 mod style;
 
@@ -7,11 +10,13 @@ use crate::{
     catalog::{Card, Catalog},
     deck::{Deck, Suggestion},
     library,
+    pictures::{Pictures, Size as PictureSize},
+    pricing::{self, Currency},
     recommended::RECIPES,
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
-use std::sync::Arc;
+use std::cell::RefCell;
 use style::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,6 +43,12 @@ enum Dialog {
     Preview(usize),
     Card(String),
     Swap(String),
+    Budget(usize),
+    Fit {
+        index: usize,
+        started: std::time::Instant,
+        swaps: Option<Vec<(String, String)>>,
+    },
     Import,
     About,
 }
@@ -56,11 +67,17 @@ pub struct Builder {
     query: Entity<InputState>,
     title: Entity<InputState>,
     batch: usize,
-    results_scroll: ScrollHandle,
+    results_scroll: UniformListScrollHandle,
+    budget_input: Entity<InputState>,
+    draft_currency: Currency,
+    market: Currency,
+    gallery: bool,
+    card_back: bool,
+    affordable: bool,
+    return_to: Option<usize>,
+    pictures: RefCell<Pictures>,
     message: Option<String>,
     save_error: Option<String>,
-    card_image: Option<Arc<Image>>,
-    loading: bool,
     focus: FocusHandle,
 }
 
@@ -84,6 +101,20 @@ impl Builder {
             }
         })
         .detach();
+        let budget_input = cx.new(|cx| InputState::new(window, cx).placeholder("No limit"));
+        cx.subscribe_in(&budget_input, window, |s, _, event, w, cx| {
+            match event {
+                InputEvent::PressEnter { .. } => match s.dialog {
+                    Some(Dialog::Name { .. }) => s.confirm_name(w, cx),
+                    Some(Dialog::Budget(_)) => s.confirm_budget(w, cx),
+                    _ => {}
+                },
+                InputEvent::Change => s.message = None,
+                _ => {}
+            }
+            cx.notify();
+        })
+        .detach();
         let (decks, save_error) = match library::load() {
             Ok(decks) => (decks, None),
             Err(e) => (Vec::new(), Some(e.to_string())),
@@ -102,18 +133,25 @@ impl Builder {
             query,
             title,
             batch: 0,
-            results_scroll: ScrollHandle::new(),
+            results_scroll: UniformListScrollHandle::new(),
+            budget_input,
+            draft_currency: Currency::Eur,
+            market: Currency::Eur,
+            gallery: true,
+            card_back: false,
+            affordable: false,
+            return_to: None,
+            pictures: RefCell::new(Pictures::new()),
             message: None,
             save_error,
-            card_image: None,
-            loading: false,
             focus: cx.focus_handle(),
         }
     }
 
     fn reset_results(&mut self) {
         self.batch = 0;
-        self.results_scroll.set_offset(point(px(0.), px(0.)));
+        self.results_scroll
+            .scroll_to_item_strict(0, ScrollStrategy::Top);
     }
 
     fn clear_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -126,6 +164,8 @@ impl Builder {
 
     fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
+        self.return_to = None;
+        self.affordable = false;
         self.dialog = None;
         self.message = None;
         self.previous.clear();
@@ -171,6 +211,9 @@ impl Builder {
             _ => commander.clone().unwrap_or_default(),
         };
         self.dialog = Some(Dialog::Name { commander, rename });
+        self.draft_currency = self.market;
+        self.budget_input
+            .update(cx, |field, cx| field.set_value("", window, cx));
         self.message = None;
         self.title.update(cx, |field, cx| {
             field.set_value(name, window, cx);
@@ -196,8 +239,17 @@ impl Builder {
             self.dialog = None;
             window.focus(&self.focus);
         } else {
+            let budget_cents = match pricing::parse_budget(&self.budget_input.read(cx).value()) {
+                Ok(value) => value,
+                Err(message) => {
+                    self.message = Some(message);
+                    return;
+                }
+            };
             self.create(
                 Deck {
+                    budget_cents,
+                    currency: self.draft_currency,
                     name,
                     commander: commander.clone().unwrap_or_default(),
                     ..Deck::default()
@@ -222,6 +274,9 @@ impl Builder {
             self.previous.remove(0);
         }
         self.picks = self.decks[i].suggestions(&self.catalog);
+        if self.affordable {
+            self.reset_results();
+        }
         self.save();
     }
 
@@ -252,34 +307,19 @@ impl Builder {
         let Some(card) = self.catalog.get(&name) else {
             return;
         };
-        let id = card.image_id.clone();
-        self.dialog = Some(Dialog::Card(name.clone()));
-        self.card_image = None;
+        self.return_to = match &self.dialog {
+            Some(Dialog::Preview(i)) => Some(*i),
+            _ => None,
+        };
+        self.dialog = Some(Dialog::Card(card.name.clone()));
+        self.card_back = false;
         self.message = None;
         window.focus(&self.focus);
-        self.loading = !id.is_empty();
-        if self.loading {
-            let task = cx
-                .background_executor()
-                .spawn(async move { fetch_image(&id) });
-            cx.spawn(async move |this, cx| {
-                let image = task.await;
-                let _ = this.update(cx, |this, cx| {
-                    if matches!(&this.dialog,Some(Dialog::Card(current)) if *current==name) {
-                        this.card_image = image;
-                        this.loading = false;
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-        }
         cx.notify();
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dialog = None;
-        self.card_image = None;
+        self.dialog = self.return_to.take().map(Dialog::Preview);
         self.message = None;
         window.focus(&self.focus);
         cx.notify();
@@ -352,39 +392,13 @@ impl Builder {
     }
 }
 
-fn fetch_image(id: &str) -> Option<Arc<Image>> {
-    if id.len() != 36 || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
-        return None;
-    }
-    let url = format!(
-        "https://cards.scryfall.io/normal/front/{}/{}/{id}.jpg",
-        &id[0..1],
-        &id[1..2]
-    );
-    let bytes = ureq::get(&url)
-        .header("User-Agent", "LudgicBuilder/0.1")
-        .config()
-        .timeout_global(Some(std::time::Duration::from_secs(8)))
-        .build()
-        .call()
-        .ok()?
-        .body_mut()
-        .with_config()
-        .limit(2_000_000)
-        .read_to_vec()
-        .ok()?;
-    bytes
-        .starts_with(&[0xff, 0xd8])
-        .then(|| Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes)))
-}
-
 impl Render for Builder {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let wide = window.viewport_size().width >= px(1050.);
         let body = match self.page {
             Page::Discover => self.discover(wide, cx),
             Page::Decks => self.collection(wide, cx),
-            Page::Library => self.library(cx),
+            Page::Library => self.library(window, cx),
             Page::Edit(i) => self.editor(i, cx),
         };
         col()

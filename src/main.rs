@@ -2,7 +2,10 @@
 
 mod catalog;
 mod deck;
+mod fit;
 mod library;
+mod pictures;
+mod pricing;
 mod recommended;
 #[cfg(test)]
 mod regression;

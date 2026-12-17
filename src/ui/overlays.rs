@@ -3,7 +3,10 @@ use super::*;
 impl Builder {
     fn preview(&self, i: usize, height: Pixels, cx: &mut Context<Self>) -> Div {
         let r = &RECIPES[i];
-        let deck = r.deck();
+        let deck = Deck {
+            currency: self.market,
+            ..r.deck()
+        };
         let stats = deck.stats(&self.catalog);
         let card = self.catalog.get(r.commander).unwrap();
         let list = col()
@@ -11,8 +14,13 @@ impl Builder {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .children(deck.cards.iter().map(|(name, n)| {
+            .children(deck.cards.iter().enumerate().map(|(idx, (name, n))| {
+                let inspect = name.clone();
+                let card = self.catalog.get(name).unwrap();
                 row()
+                    .id(("preview-card", idx))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(GLOW)))
                     .gap_3()
                     .flex_none()
                     .h(px(32.))
@@ -21,7 +29,15 @@ impl Builder {
                     .child(sub().w(px(25.)).child(format!("{n}×")))
                     .child(div().truncate().child(name.clone()))
                     .child(space())
-                    .child(cost(self.catalog.get(name).unwrap()))
+                    .child(cost(card))
+                    .child(
+                        sub()
+                            .w(px(90.))
+                            .text_right()
+                            .text_color(rgb(GOLD))
+                            .child(cards::quote(card, deck.currency)),
+                    )
+                    .on_click(cx.listener(move |s, _, w, cx| s.inspect(inspect.clone(), w, cx)))
             }));
         col()
             .h(height.min(px(636.)))
@@ -44,11 +60,30 @@ impl Builder {
                     .child(mana(&card.colors, 21.)),
             )
             .child(
-                div()
+                row()
+                    .id("preview-commander")
+                    .cursor_pointer()
+                    .gap_2()
                     .text_color(rgb(GOLD))
-                    .child(format!("{}   ·   {}", r.commander, r.archetype)),
+                    .child(format!("{}   ·   {}", r.commander, r.archetype))
+                    .child(icon("chevron-right", 16., GOLD))
+                    .child(space())
+                    .child(sub().child(cards::quote(card, deck.currency)))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.inspect(RECIPES[i].commander.to_owned(), w, cx)
+                    })),
             )
             .child(sub().child(r.description))
+            .child(
+                row()
+                    .justify_between()
+                    .child(sub().child(format!("{} estimate", deck.currency.source())))
+                    .child(
+                        div()
+                            .text_color(rgb(GOLD))
+                            .child(cards::total_label(&deck, &self.catalog)),
+                    ),
+            )
             .child(
                 row()
                     .justify_between()
@@ -67,7 +102,10 @@ impl Builder {
                         button("copy", "Copy list", "copy", false).on_click(cx.listener(
                             move |s, _, w, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(library::export(
-                                    &RECIPES[i].deck(),
+                                    &Deck {
+                                        currency: s.market,
+                                        ..RECIPES[i].deck()
+                                    },
                                 )));
                                 s.close(w, cx);
                                 s.message = Some("Deck list copied to the clipboard.".into());
@@ -77,7 +115,14 @@ impl Builder {
                     .child(
                         button("build", "Build this deck", "plus", true).on_click(cx.listener(
                             move |s, _, w, cx| {
-                                s.create(RECIPES[i].deck(), w, cx);
+                                s.create(
+                                    Deck {
+                                        currency: s.market,
+                                        ..RECIPES[i].deck()
+                                    },
+                                    w,
+                                    cx,
+                                );
                             },
                         )),
                     ),
@@ -88,43 +133,93 @@ impl Builder {
         let Page::Edit(i) = self.page else {
             return col();
         };
-        let rows = self.decks[i]
+        let deck = &self.decks[i];
+        let card = self.catalog.get(incoming).unwrap();
+        let suggested = self
+            .picks
+            .iter()
+            .find(|p| p.name == incoming)
+            .and_then(|p| p.replace.as_deref());
+        let mut cuts: Vec<_> = deck
             .cards
             .iter()
-            .enumerate()
-            .map(|(index, (name, count))| {
-                let from = name.clone();
-                let to = incoming.to_owned();
-                row()
-                    .id(("swap-out", index))
-                    .h(px(40.))
-                    .flex_none()
-                    .gap_3()
-                    .px_3()
-                    .cursor_pointer()
-                    .rounded_md()
-                    .hover(|d| d.bg(rgb(GLOW)))
-                    .child(sub().w(px(25.)).child(format!("{count}×")))
-                    .child(div().truncate().flex_1().child(name.clone()))
-                    .when_some(self.catalog.get(name), |d, card| d.child(cost(card)))
-                    .child(icon("replace", 16., GOLD))
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        s.edit(|deck, catalog| {
-                            let card = catalog.get(&to).ok_or("Unknown card.")?;
-                            deck.swap(&from, card, catalog)
-                        });
-                        if s.message.is_none() {
-                            s.close(w, cx);
-                            s.message = Some(format!("Replaced {from} with {to}."));
-                        }
-                        cx.notify();
-                    }))
-            });
+            .filter(|(name, _)| name.as_str() != incoming)
+            .collect();
+        cuts.sort_by_key(|(name, _)| {
+            (
+                suggested != Some(name.as_str()),
+                std::cmp::Reverse(self.catalog.get(name).and_then(|c| deck.currency.price(c))),
+            )
+        });
+        let rows = cuts.into_iter().enumerate().map(|(index, (name, count))| {
+            let from = name.clone();
+            let to = incoming.to_owned();
+            let after = pricing::estimate_swap(deck, &self.catalog, name, card);
+            let tone = if deck.budget_cents.is_some_and(|b| after.known_cents > b) {
+                RED
+            } else if after.missing > 0 {
+                GOLD
+            } else {
+                GREEN
+            };
+            let after_price = format!(
+                "{}{}",
+                deck.currency.format(after.known_cents),
+                if after.missing > 0 { " + ?" } else { "" }
+            );
+            row()
+                .id(("swap-out", index))
+                .h(px(40.))
+                .flex_none()
+                .gap_3()
+                .px_3()
+                .cursor_pointer()
+                .rounded_md()
+                .hover(|d| d.bg(rgb(GLOW)))
+                .child(sub().w(px(25.)).child(format!("{count}×")))
+                .child(div().truncate().flex_1().child(name.clone()))
+                .when(suggested == Some(name.as_str()), |d| {
+                    d.child(label().child("SUGGESTED"))
+                })
+                .when_some(self.catalog.get(name), |d, card| {
+                    d.child(sub().child(cards::quote(card, deck.currency)))
+                })
+                .child(
+                    div()
+                        .w(px(112.))
+                        .text_right()
+                        .text_color(rgb(tone))
+                        .child(after_price),
+                )
+                .child(icon("replace", 16., GOLD))
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    s.edit(|deck, catalog| {
+                        let card = catalog.get(&to).ok_or("Unknown card.")?;
+                        deck.swap(&from, card, catalog)
+                    });
+                    if s.message.is_none() {
+                        s.close(w, cx);
+                        s.message = Some(format!("Replaced {from} with {to}."));
+                    }
+                    cx.notify();
+                }))
+        });
         col()
             .h(height.min(px(565.)))
             .gap_3()
             .child(serif(25.).child(format!("Swap in {incoming}")))
-            .child(sub().child("Choose one card to remove from the main deck."))
+            .child(sub().child(format!(
+                "{} for one copy  ·  Current deck estimate {}",
+                cards::quote(card, deck.currency),
+                cards::total_label(deck, &self.catalog)
+            )))
+            .child(
+                row()
+                    .px_3()
+                    .child(label().child("REMOVE ONE"))
+                    .child(space())
+                    .child(label().child("NEW DECK TOTAL")),
+            )
             .child(divider())
             .child(
                 col()
@@ -139,110 +234,156 @@ impl Builder {
     fn detail(&self, name: &str, height: Pixels, cx: &mut Context<Self>) -> Div {
         let card = self.catalog.get(name).unwrap();
         let name = card.name.clone();
-        let action =
-            match self.page {
-                Page::Edit(_) if self.pane == Pane::Commander && card.commander => Some(
-                    button("choose", "Set commander", "crown", true)
-                        .on_click(cx.listener(move |s, _, w, cx| s.choose(name.clone(), w, cx))),
+        let action = match self.page {
+            Page::Edit(_) if self.pane == Pane::Commander && card.commander => Some(
+                button("choose", "Set commander", "crown", true)
+                    .on_click(cx.listener(move |s, _, w, cx| s.choose(name.clone(), w, cx))),
+            ),
+            Page::Edit(i) if self.can_swap(&self.decks[i], card) => Some(
+                button("swap-in", "Swap in", "replace", true)
+                    .on_click(cx.listener(move |s, _, w, cx| s.swap_dialog(name.clone(), w, cx))),
+            ),
+            Page::Edit(i) if self.decks[i].commander != name => Some(
+                button("add", "Add to deck", "plus", true).on_click(cx.listener(
+                    move |s, _, w, cx| {
+                        s.add(&name);
+                        if s.message.is_none() {
+                            s.close(w, cx);
+                        }
+                        cx.notify();
+                    },
+                )),
+            ),
+            Page::Library if card.commander => Some(
+                button("lead", "Build around this card", "crown", true).on_click(
+                    cx.listener(move |s, _, w, cx| s.name_dialog(Some(name.clone()), false, w, cx)),
                 ),
-                Page::Edit(i)
-                    if self.decks[i].count() == 100
-                        && self.decks[i].commander != name
-                        && !self.decks[i].cards.contains_key(&name) =>
-                {
-                    Some(button("swap-in", "Swap in", "replace", true).on_click(
-                        cx.listener(move |s, _, w, cx| s.swap_dialog(name.clone(), w, cx)),
-                    ))
-                }
-                Page::Edit(i) if self.decks[i].commander != name => Some(
-                    button("add", "Add to deck", "plus", true).on_click(cx.listener(
-                        move |s, _, w, cx| {
-                            s.add(&name);
-                            if s.message.is_none() {
-                                s.close(w, cx);
-                            }
-                            cx.notify();
+            ),
+            _ => None,
+        };
+        let height = height.min(px(510.));
+        let width = (f32::from(height) - 48.) / 1.396;
+        let scan = col()
+            .items_center()
+            .gap_2()
+            .flex_none()
+            .child(self.scan(card, true, self.card_back, width, cx))
+            .when(card.back_image_id.is_some(), |d| {
+                d.child(
+                    button(
+                        "flip",
+                        if self.card_back {
+                            "Show front"
+                        } else {
+                            "Show back"
                         },
-                    )),
-                ),
-                Page::Library if card.commander => Some(
-                    button("lead", "Build around this card", "crown", true).on_click(cx.listener(
-                        move |s, _, w, cx| s.name_dialog(Some(name.clone()), false, w, cx),
-                    )),
-                ),
-                _ => None,
-            };
-        let mut content = row().items_start().gap_5().h(height.min(px(420.)));
-        if let Some(image) = &self.card_image {
-            content = content.child(
-                img(image.clone())
-                    .flex_none()
-                    .w(px(286.))
-                    .h_full()
-                    .object_fit(ObjectFit::Contain),
-            );
-        }
+                        "replace",
+                        false,
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.card_back = !s.card_back;
+                        cx.notify();
+                    })),
+                )
+            });
         let id = card.image_id.clone();
-        content.child(
-            col()
-                .h_full()
-                .flex_1()
-                .min_w_0()
-                .gap_3()
-                .child(serif(24.).child(card.name.clone()))
-                .child(
-                    row()
-                        .justify_between()
-                        .child(cost(card))
-                        .when(!card.characteristics.is_empty(), |d| {
-                            d.child(pill(card.characteristics.clone()))
-                        }),
-                )
-                .child(div().text_color(rgb(GOLD)).child(card.type_line.clone()))
-                .child(divider())
-                .child(
-                    div()
-                        .id("oracle")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .line_height(px(22.))
-                        .child(card.text.clone()),
-                )
-                .child(row().gap_2().child(sub().child("Color identity")).child(
-                    if card.colors.is_empty() {
+        let market = self.currency();
+        let print = format!(
+            "{}  ·  #{}",
+            card.set_code.to_uppercase(),
+            card.collector_number
+        );
+        let prices = row()
+            .gap_2()
+            .children([Currency::Eur, Currency::Usd].map(|currency| {
+                let foil = match currency {
+                    Currency::Eur => card.eur_foil,
+                    Currency::Usd => card.usd_foil,
+                };
+                col()
+                    .flex_1()
+                    .gap_1()
+                    .rounded_md()
+                    .p_3()
+                    .bg(rgb(PANEL))
+                    .child(sub().child(format!(
+                        "{}{}",
+                        currency.source(),
+                        if foil { " · Foil" } else { "" }
+                    )))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(17.))
+                            .when(currency == market, |d| d.text_color(rgb(GOLD)))
+                            .child(cards::quote(card, currency)),
+                    )
+            }));
+        let card = &card.display_face(self.card_back);
+        let body = col()
+            .id(if self.card_back {
+                "card-back-description"
+            } else {
+                "card-description"
+            })
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_3()
+            .child(serif(25.).child(card.name.clone()))
+            .child(
+                row()
+                    .justify_between()
+                    .child(cost(card))
+                    .when(!card.characteristics.is_empty(), |d| {
+                        d.child(pill(card.characteristics.clone()))
+                    }),
+            )
+            .child(div().text_color(rgb(GOLD)).child(card.type_line.clone()))
+            .child(divider())
+            .child(
+                div()
+                    .flex_none()
+                    .line_height(px(22.))
+                    .child(cards::description(card)),
+            )
+            .when(!card.flavor.is_empty(), |d| {
+                d.child(sub().flex_none().italic().child(card.flavor.clone()))
+            })
+            .child(
+                row()
+                    .gap_2()
+                    .child(sub().child("Color identity"))
+                    .child(if card.colors.is_empty() {
                         sub().child("Colorless")
                     } else {
                         mana(&card.colors, 17.)
-                    },
-                ))
-                .when(self.loading, |d| {
-                    d.child(sub().child("Loading card image…"))
-                })
-                .child(
-                    row()
-                        .gap_2()
-                        .when(!id.is_empty(), |d| {
-                            d.child(button("link", "Scryfall", "external-link", false).on_click(
-                                move |_, _, cx| {
-                                    cx.open_url(&format!("https://scryfall.com/card/{id}"))
-                                },
-                            ))
-                        })
-                        .child(space())
-                        .children(action),
-                ),
-        )
+                    })
+                    .child(space())
+                    .child(sub().child(print)),
+            );
+        row().items_start().gap_5().h(height).child(scan).child(
+            col().h_full().flex_1().min_w_0().gap_3().child(body)
+                .child(prices)
+                .child(sub().child(format!("Scryfall  ·  {}  ·  Lowest nonfoil estimate, or foil when flagged. Images may show a different printing.",crate::catalog::SNAPSHOT_DATE)))
+                .child(row().gap_2()
+                    .child(button("link","Scryfall","external-link",false)
+                        .on_click(move |_,_,cx|cx.open_url(&format!("https://scryfall.com/card/{id}"))))
+                    .child(space()).children(action)))
     }
 
     pub(super) fn overlay(&self, dialog: &Dialog, window: &Window, cx: &mut Context<Self>) -> Div {
         let height = window.viewport_size().height - px(150.);
         let width = match dialog {
             Dialog::Preview(_) | Dialog::Swap(_) => 600.,
-            Dialog::Card(_) => 790.,
+            Dialog::Card(_) => 828.,
+            Dialog::Budget(_) => 505.,
+            Dialog::Fit { .. } => 760.,
             _ => 482.,
         };
         let body = match dialog {
+            Dialog::Budget(i) => self.budget_dialog(*i, cx),
+            Dialog::Fit { index, swaps, .. } => self.fit_view(*index, swaps.as_deref(), height, cx),
             Dialog::Name { rename, commander } => {
                 let action = if *rename { "Save name" } else { "Create deck" };
                 col()
@@ -252,6 +393,18 @@ impl Builder {
                         d.child(sub().child(format!("Commander   ·   {name}")))
                     })
                     .child(Input::new(&self.title))
+                    .when(!*rename, |d| {
+                        d.child(
+                            row()
+                                .justify_between()
+                                .child(sub().child("Total budget (optional)"))
+                                .child(self.market_toggle(true, cx)),
+                        )
+                        .child(Input::new(&self.budget_input))
+                        .child(sub().child(
+                            "Includes your commander and every land. You can adjust it later.",
+                        ))
+                    })
                     .child(
                         row()
                             .justify_end()
@@ -313,9 +466,13 @@ impl Builder {
                     .child(row().justify_end().child(paste))
             }
             Dialog::About => {
-                let data = "Version 0.1.0   ·   Commander catalog from Scryfall, December 17, 2026. Popularity rankings from EDHREC.";
+                let data = format!(
+                    "Version {}   ·   Scryfall catalog and prices from {}. Popularity rankings from EDHREC.",
+                    env!("CARGO_PKG_VERSION"),
+                    crate::catalog::SNAPSHOT_DATE
+                );
                 let notice = "Ludgic Builder is unofficial fan content under the Wizards Fan Content Policy. Wizards of the Coast does not endorse this project. Magic card text and imagery © Wizards of the Coast LLC.";
-                let privacy = "Deck lists stay on this device. Opening a card requests its image from Scryfall.";
+                let privacy = "Deck lists stay on this device. Card pictures load from Scryfall and are cached locally. Estimates exclude shipping.";
                 col()
                     .gap_4()
                     .child(serif(26.).child("Ludgic Builder"))

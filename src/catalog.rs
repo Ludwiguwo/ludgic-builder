@@ -5,6 +5,9 @@ use flate2::read::GzDecoder;
 use serde::Deserialize;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
+/// UTC date of the bundled Scryfall Default Cards prices.
+pub const SNAPSHOT_DATE: &str = include_str!("../assets/catalog.date");
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Card {
     pub name: String,
@@ -17,8 +20,42 @@ pub struct Card {
     pub colors: String,
     /// Whether this card can lead a deck by itself.
     pub commander: bool,
-    /// Scryfall printing UUID for this entry in the Oracle bulk export.
+    /// Scryfall printing UUID for the selected English paper scan.
     pub image_id: String,
+    /// The same printing UUID for a distinct scan on the back of a card.
+    pub back_image_id: Option<String>,
+    pub set_code: String,
+    pub collector_number: String,
+    pub flavor: String,
+    /// Lowest nonfoil estimates across eligible printings, falling back to
+    /// regular foil only when explicitly flagged. Missing quotes stay unknown.
+    pub eur_cents: Option<u32>,
+    pub usd_cents: Option<u32>,
+    pub eur_foil: bool,
+    pub usd_foil: bool,
+}
+
+impl Card {
+    /// A single printed side for the inspector. Split and Adventure cards share
+    /// one scan, so their combined rules text stays visible.
+    pub fn display_face(&self, back: bool) -> Self {
+        let mut face = self.clone();
+        if self.back_image_id.is_some() {
+            let section = |s: &str, sep: &str| {
+                s.split(sep)
+                    .nth(usize::from(back))
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            face.name = section(&self.name, " // ");
+            face.type_line = section(&self.type_line, " // ");
+            face.mana_cost = section(&self.mana_cost, " // ");
+            face.characteristics = section(&self.characteristics, " // ");
+            face.text = section(&self.text, "\n//\n");
+            face.flavor = section(&self.flavor, "\n//\n");
+        }
+        face
+    }
 }
 
 // Build this immutable index just once, including across windows and test cases.
@@ -149,6 +186,73 @@ mod tests {
                 assert_eq!(catalog.get(front).unwrap().name, card.name);
             }
         }
+    }
+
+    #[test]
+    fn every_printing_has_a_description_and_consistent_images() {
+        let catalog = Catalog::load();
+        for card in catalog.cards() {
+            assert!(!card.text.trim().is_empty(), "{}", card.name);
+            assert!(!card.set_code.is_empty());
+            assert!(!card.collector_number.is_empty());
+            if let Some(back) = &card.back_image_id {
+                assert_eq!(back, &card.image_id);
+                assert!(card.name.contains(" // "));
+            }
+        }
+        let bear = catalog.get("Grizzly Bears").unwrap();
+        assert_eq!(bear.characteristics, "2/2");
+        assert_eq!(bear.text, "No rules text.");
+        assert!(catalog.cards().iter().any(|card| !card.flavor.is_empty()));
+        assert!(catalog.get("Island").unwrap().text.contains("{U}"));
+        assert!(
+            catalog
+                .get("Valki, God of Lies")
+                .unwrap()
+                .back_image_id
+                .is_some()
+        );
+        assert!(catalog.get("Fire // Ice").unwrap().back_image_id.is_none());
+    }
+
+    #[test]
+    fn double_faced_scans_keep_costs_stats_and_text_on_the_correct_side() {
+        let catalog = Catalog::load();
+        for card in catalog.cards().iter().filter(|c| c.back_image_id.is_some()) {
+            for back in [false, true] {
+                let face = card.display_face(back);
+                assert!(!face.name.is_empty() && !face.type_line.is_empty());
+                assert!(!face.text.is_empty() && !face.text.contains("\n//\n"));
+                assert!(!face.flavor.contains("\n//\n"));
+            }
+        }
+        let abbey = catalog.get("Westvale Abbey").unwrap();
+        assert!(abbey.display_face(false).characteristics.is_empty());
+        assert_eq!(abbey.display_face(true).characteristics, "9/7");
+        let delver = catalog.get("Delver of Secrets").unwrap();
+        assert_eq!(delver.display_face(false).mana_cost, "{U}");
+        assert!(delver.display_face(true).mana_cost.is_empty());
+        let valki = catalog.get("Valki, God of Lies").unwrap();
+        assert_eq!(valki.display_face(true).characteristics, "Loyalty 5");
+    }
+
+    #[test]
+    fn quotes_are_positive_or_unknown_and_have_a_snapshot_date() {
+        assert_eq!(SNAPSHOT_DATE.len(), 10);
+        assert!(SNAPSHOT_DATE.starts_with("20"));
+        let catalog = Catalog::load();
+        for card in catalog.cards() {
+            for (price, foil) in [
+                (card.eur_cents, card.eur_foil),
+                (card.usd_cents, card.usd_foil),
+            ] {
+                assert_ne!(price, Some(0));
+                assert!(!foil || price.is_some());
+            }
+        }
+        let ring = catalog.get("Sol Ring").unwrap();
+        assert!(ring.eur_cents.is_some() && !ring.eur_foil);
+        assert!(ring.usd_cents.is_some() && !ring.usd_foil);
     }
 
     #[test]

@@ -9,7 +9,11 @@ use anyhow::{Context, Result, bail, ensure};
 use directories::ProjectDirs;
 use tempfile::NamedTempFile;
 
-use crate::{catalog::Catalog, deck::Deck};
+use crate::{
+    catalog::Catalog,
+    deck::Deck,
+    pricing::{Currency, parse_budget},
+};
 
 fn library_path() -> Result<PathBuf> {
     let dirs = ProjectDirs::from("com", "Ludgic", "Ludgic Builder")
@@ -59,6 +63,12 @@ pub fn export(deck: &Deck) -> String {
         let title = deck.name.replace(['\r', '\n'], " ");
         text.push_str(&format!("// Name: {title}\n"));
     }
+    if deck.budget_cents.is_some() || deck.currency != Currency::default() {
+        text.push_str(&format!("// Currency: {}\n", deck.currency.code()));
+    }
+    if let Some(cents) = deck.budget_cents {
+        text.push_str(&format!("// Budget: {}.{:02}\n", cents / 100, cents % 100));
+    }
     if !deck.commander.is_empty() {
         text.push_str(&format!("Commander\n1 {}\n\n", deck.commander));
     }
@@ -107,6 +117,16 @@ fn quantity_and_name(line: &str, number: usize) -> Result<(u32, &str)> {
     Ok((count, name.trim_start()))
 }
 
+// Try the full name first. A set code, foil marker or deck tag can follow
+// a card that itself contains punctuation, so prefer the longest known name.
+fn card_name_candidates(input: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(input).chain(
+        input
+            .rmatch_indices(['(', '[', '*', '#'])
+            .map(|(index, _)| input[..index].trim_end()),
+    )
+}
+
 /// Import a draft. Only explicitly marked commanders go in the command zone.
 /// The editor reports color identity, singleton and completion issues.
 pub fn import(text: &str, catalog: &Catalog) -> Result<Deck> {
@@ -126,6 +146,23 @@ pub fn import(text: &str, catalog: &Catalog) -> Result<Deck> {
             continue;
         }
         let line = match heading.split_once(':') {
+            Some((label, value))
+                if comment.is_some() && label.trim().eq_ignore_ascii_case("currency") =>
+            {
+                deck.currency = match value.trim().to_ascii_uppercase().as_str() {
+                    "EUR" => Currency::Eur,
+                    "USD" => Currency::Usd,
+                    _ => bail!("Line {number}: currency must be EUR or USD."),
+                };
+                continue;
+            }
+            Some((label, value))
+                if comment.is_some() && label.trim().eq_ignore_ascii_case("budget") =>
+            {
+                deck.budget_cents = parse_budget(value.trim())
+                    .map_err(|error| anyhow::anyhow!("Line {number}: {error}"))?;
+                continue;
+            }
             Some((label, value)) if label.trim().eq_ignore_ascii_case("commander") => {
                 section = Section::Commander;
                 value.trim()
@@ -144,23 +181,20 @@ pub fn import(text: &str, catalog: &Catalog) -> Result<Deck> {
         };
 
         let (count, name) = quantity_and_name(line, number)?;
-        let lower = name.to_ascii_lowercase();
-        let commander = section == Section::Commander
-            || ["*cmdr*", "[commander]", "[commander{top}]", "#!commander"]
-                .iter()
-                .any(|tag| lower.contains(tag));
-        // Arena set/collector data, foil markers and deck-site tags follow the name.
-        // Keep " // " intact for split and double-faced cards.
-        let name = name
-            .split(['(', '[', '*', '#'])
-            .next()
-            .unwrap_or_default()
-            .trim();
-        let Some(card) = catalog.get(name) else {
+        let Some((card, annotations)) = card_name_candidates(name).find_map(|candidate| {
+            catalog
+                .get(candidate)
+                .map(|card| (card, &name[candidate.len()..]))
+        }) else {
             bail!(
                 "Line {number}: unknown card “{name}”. Check the English spelling and Commander legality."
             );
         };
+        let lower = annotations.to_ascii_lowercase();
+        let commander = section == Section::Commander
+            || ["*cmdr*", "[commander]", "[commander{top}]", "#!commander"]
+                .iter()
+                .any(|tag| lower.contains(tag));
         if commander {
             ensure!(
                 count == 1 && deck.commander.is_empty(),
@@ -202,6 +236,8 @@ mod tests {
             name: "Éowyn's list".into(),
             commander: "Éowyn, Shieldmaiden".into(),
             cards: [("Island".into(), 5)].into(),
+            budget_cents: Some(12_505),
+            currency: Currency::Usd,
         };
         save_to(&path, &[deck.clone(), Deck::default()])?;
         let loaded = load_from(&path)?;
@@ -209,6 +245,8 @@ mod tests {
         assert_eq!(loaded[0].name, deck.name);
         assert_eq!(loaded[0].commander, deck.commander);
         assert_eq!(loaded[0].cards, deck.cards);
+        assert_eq!(loaded[0].budget_cents, deck.budget_cents);
+        assert_eq!(loaded[0].currency, deck.currency);
         save_to(&path, &[])?;
         assert!(load_from(&path)?.is_empty());
         assert_eq!(fs::read_dir(path.parent().unwrap())?.count(), 1);
@@ -224,6 +262,81 @@ mod tests {
             assert!(load_from(&path).is_err());
             assert!(save_to(&path, &[]).is_err());
             assert_eq!(fs::read_to_string(&path)?, bad);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn libraries_predating_budgets_load_with_euros_and_no_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("decks.json");
+        fs::write(
+            &path,
+            r#"[{"name":"Old list","commander":"Teysa Karlov","cards":{"Plains":2}}]"#,
+        )?;
+        let decks = load_from(&path)?;
+        assert_eq!(decks[0].currency, Currency::Eur);
+        assert_eq!(decks[0].budget_cents, None);
+        assert_eq!(decks[0].cards["Plains"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn clipboard_preserves_budget_cents_and_currency_independently() -> Result<()> {
+        let catalog = Catalog::load();
+        let mut deck = import("1 Sol Ring", &catalog)?;
+        for currency in [Currency::Eur, Currency::Usd] {
+            deck.currency = currency;
+            for budget in [
+                None,
+                Some(0),
+                Some(1),
+                Some(12_505),
+                Some(10_000),
+                Some(u64::MAX),
+            ] {
+                deck.budget_cents = budget;
+                let text = export(&deck);
+                assert_eq!(text.contains("// Budget:"), budget.is_some());
+                assert_eq!(
+                    text.contains("// Currency:"),
+                    budget.is_some() || currency == Currency::Usd
+                );
+                if budget == Some(12_505) {
+                    assert!(text.contains("// Budget: 125.05\n"));
+                }
+                let restored = import(&text, &catalog)?;
+                assert_eq!(restored.currency, currency);
+                assert_eq!(restored.budget_cents, budget);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn punctuation_inside_a_name_takes_precedence_over_tags() {
+        let name = "Test *Card* (Special)";
+        let line = format!("{name} (ABC) 42 *F* [Commander]");
+        let matched = card_name_candidates(&line)
+            .find(|&candidate| [name, "Test *Card*", "Test"].contains(&candidate));
+        assert_eq!(matched, Some(name));
+    }
+
+    #[test]
+    fn every_catalog_name_round_trips_and_front_faces_import_with_annotations() -> Result<()> {
+        let catalog = Catalog::load();
+        for chunk in catalog.cards().chunks(99) {
+            let deck = Deck {
+                cards: chunk.iter().map(|card| (card.name.clone(), 1)).collect(),
+                ..Deck::default()
+            };
+            assert_eq!(import(&export(&deck), &catalog)?.cards, deck.cards);
+            for card in chunk {
+                if let Some((front, _)) = card.name.split_once(" // ") {
+                    let line = format!("1x {front} (SET) 42 *F*");
+                    assert_eq!(import(&line, &catalog)?.cards[&card.name], 1);
+                }
+            }
         }
         Ok(())
     }
@@ -280,6 +393,8 @@ mod tests {
             "Commander\n1 Sol Ring",
             "2 Teysa Karlov *CMDR*",
             "Commander: Teysa Karlov\nCommander: The Ur-Dragon",
+            "// Currency: GBP\n1 Island",
+            "// Budget: many\n1 Forest",
             "0 Island",
             "99 Island\n1 Forest",
             "4294967296 Island",

@@ -76,6 +76,7 @@ impl Recipe {
             name: self.title.to_owned(),
             commander: self.commander.to_owned(),
             cards,
+            ..Default::default()
         }
     }
 }

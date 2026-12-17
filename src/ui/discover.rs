@@ -210,6 +210,7 @@ impl Builder {
                                 .gap_3()
                                 .child(serif(28.).child("Recommended decks"))
                                 .child(space())
+                                .when(wide, |d| d.child(self.market_toggle(false, cx)))
                                 .child(sub().child("Color identity"))
                                 .child(self.filters(cx)),
                         )
@@ -259,6 +260,17 @@ impl Builder {
                                 format!("{} / 100 cards", deck.count()),
                                 RECIPES.iter().position(|r| r.commander == deck.commander),
                             )
+                        };
+                        let cost = if recipes {
+                            cards::total_label(
+                                &Deck {
+                                    currency: self.market,
+                                    ..RECIPES[i].deck()
+                                },
+                                &self.catalog,
+                            )
+                        } else {
+                            cards::total_label(&self.decks[i], &self.catalog)
                         };
                         let colors = self.catalog.get(leader).map_or("", |c| c.colors.as_str());
                         let title = if leader.is_empty() {
@@ -319,6 +331,7 @@ impl Builder {
                                             .child(serif(22.).truncate().child(name.to_owned()))
                                             .child(sub().truncate().child(title.to_owned())),
                                     )
+                                    .child(sub().text_color(rgb(GOLD)).child(cost))
                                     .child(icon("chevron-right", 19., GOLD)),
                             )
                             .on_click(cx.listener(move |s, _, w, cx| {
