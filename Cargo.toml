@@ -27,3 +27,7 @@ strip = true
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
+
+# GPUI 0.2 pulls in xattr 0.2, which still references Linux ENOATTR.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.189"
