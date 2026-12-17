@@ -18,21 +18,38 @@ pub fn plan(deck: &Deck, catalog: &Catalog) -> Vec<(String, String)> {
     let mut keep = HashSet::from([commander.name.as_str()]);
     let mut removed = HashSet::new();
 
+    // Spend at most one average slot on a replacement to leave room for
+    // other cards. Keep a five-cent minimum search range for tight budgets
+    // and relax the price ceiling if those options run out.
+    let available = budget.saturating_sub(u64::from(
+        deck.currency.price(commander).unwrap_or_default(),
+    ));
+    let mut ceiling = (available / 99).max(5);
     while subtotal > budget {
         let start = swaps.len();
         let mut largest = 0;
         // Suggestions already favor role/type matches and larger savings.
         // Consume independent edits from each batch, then refresh the ranking.
-        for pick in draft.suggestions(catalog) {
+        // Filter out prior trades before ranking. Otherwise a handful of
+        // previously cut signature cards can crowd out all new alternatives.
+        for pick in draft.cheaper_swaps(
+            catalog,
+            commander,
+            |card| !keep.contains(card.name.as_str()),
+            |card| {
+                !removed.contains(card.name.as_str())
+                    && deck
+                        .currency
+                        .price(card)
+                        .is_some_and(|p| u64::from(p) <= ceiling)
+            },
+        ) {
             let Some(from) = pick.replace else { continue };
             let (Some(out), Some(incoming)) = (catalog.get(&from), catalog.get(&pick.name)) else {
                 continue;
             };
             // Track canonical names even if an old library used front-face aliases.
-            if keep.contains(out.name.as_str())
-                || removed.contains(out.name.as_str())
-                || removed.contains(incoming.name.as_str())
-            {
+            if keep.contains(out.name.as_str()) || removed.contains(incoming.name.as_str()) {
                 continue;
             }
             let (Some(old), Some(new)) = (deck.currency.price(out), deck.currency.price(incoming))
@@ -56,7 +73,10 @@ pub fn plan(deck: &Deck, catalog: &Catalog) -> Vec<(String, String)> {
             }
         }
         if swaps.len() == start {
-            break;
+            if ceiling == u64::MAX {
+                break;
+            }
+            ceiling = u64::MAX;
         }
     }
     swaps
@@ -121,6 +141,32 @@ mod tests {
             after.known_cents
         );
         assert!(deck.issues(c).is_empty());
+    }
+
+    #[test]
+    fn tight_budgets_find_candidates_beyond_previously_removed_cards() {
+        let c = &Catalog::load();
+        for recipe in RECIPES {
+            for currency in [Currency::Eur, Currency::Usd] {
+                let mut deck = recipe.deck();
+                deck.currency = currency;
+                let start = estimate(&deck, c).known_cents;
+                let goal = start / 3;
+                deck.budget_cents = Some(goal);
+                let lands = deck.stats(c).lands;
+                for (from, to) in plan(&deck, c) {
+                    deck.swap(&from, c.get(&to).unwrap(), c).unwrap();
+                }
+                assert!(
+                    estimate(&deck, c).known_cents <= goal,
+                    "{} {currency:?}",
+                    recipe.title
+                );
+                assert_eq!(deck.commander, recipe.commander);
+                assert_eq!(deck.stats(c).lands, lands);
+                assert!(deck.issues(c).is_empty());
+            }
+        }
     }
 
     #[test]

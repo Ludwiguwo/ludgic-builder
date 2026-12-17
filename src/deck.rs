@@ -462,10 +462,16 @@ impl Deck {
                 return picks;
             }
         }
-        self.cheaper_swaps(catalog, commander)
+        self.cheaper_swaps(catalog, commander, |_| true, |_| true)
     }
 
-    fn cheaper_swaps(&self, catalog: &Catalog, commander: &Card) -> Vec<Suggestion> {
+    pub(crate) fn cheaper_swaps(
+        &self,
+        catalog: &Catalog,
+        commander: &Card,
+        allow_cut: impl Fn(&Card) -> bool,
+        allow_pick: impl Fn(&Card) -> bool,
+    ) -> Vec<Suggestion> {
         // Compare one copy at a time, keeping land count unchanged. Even if no
         // single edit meets the budget, each offered swap reduces the known total.
         let mut highest = [0; 2];
@@ -477,7 +483,7 @@ impl Deck {
             let Some(price) = self.currency.price(card) else {
                 continue;
             };
-            if count == 0 || price == 0 {
+            if count == 0 || price == 0 || !allow_cut(card) {
                 continue;
             }
             let max_price = &mut highest[usize::from(is_land(card))];
@@ -493,9 +499,11 @@ impl Deck {
             return vec![];
         }
         let cheaper = |card: &Card| {
-            self.currency
-                .price(card)
-                .is_some_and(|price| price < highest[usize::from(is_land(card))])
+            allow_pick(card)
+                && self
+                    .currency
+                    .price(card)
+                    .is_some_and(|price| price < highest[usize::from(is_land(card))])
         };
         let mut options = self.shortlist(catalog, commander, cheaper);
 
