@@ -135,6 +135,14 @@ impl Builder {
                     )
                 },
             )
+            .when(deck.count() < 100, |d| {
+                d.child(
+                    button("finish", "Finish deck", "", true)
+                        .h(px(30.))
+                        .px_3()
+                        .on_click(cx.listener(move |s, _, w, cx| s.open_generator(Some(i), w, cx))),
+                )
+            })
             .child(
                 tab("edit-budget", action, true)
                     .h(px(30.))
@@ -258,11 +266,12 @@ impl Builder {
                     .child(divider())
                     .child(self.cost_breakdown(&deck)),
             )
-            .child(sub().child(format!(
-                "{} prices via Scryfall   ·   {}",
-                currency.source(),
-                crate::catalog::SNAPSHOT_DATE
-            )))
+            .child(
+                row()
+                    .justify_between()
+                    .child(sub().child(currency.source()))
+                    .child(self.price_status(cx)),
+            )
             .child(
                 row()
                     .gap_3()

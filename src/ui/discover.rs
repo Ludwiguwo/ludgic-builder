@@ -216,17 +216,22 @@ impl Builder {
                         )
                         .child(self.deck_grid(&recipes, true, wide, cx))
                         .child(
-                            row().justify_center().mt_6().child(
-                                sub()
-                                    .id("about")
-                                    .cursor_pointer()
-                                    .hover(|d| d.text_color(rgb(GOLD)))
-                                    .child("About Ludgic Builder   ·   Unofficial fan content")
-                                    .on_click(cx.listener(|s, _, _, cx| {
-                                        s.dialog = Some(Dialog::About);
-                                        cx.notify();
-                                    })),
-                            ),
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .mt_6()
+                                .child(self.price_status(cx))
+                                .child(
+                                    sub()
+                                        .id("about")
+                                        .cursor_pointer()
+                                        .hover(|d| d.text_color(rgb(GOLD)))
+                                        .child("About Ludgic Builder   ·   Unofficial fan content")
+                                        .on_click(cx.listener(|s, _, _, cx| {
+                                            s.dialog = Some(Dialog::About);
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 ),
         )

@@ -1,15 +1,21 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod autobuild;
 mod catalog;
 mod deck;
 mod fit;
+mod generate;
+#[cfg(test)]
+mod generation_tests;
 mod library;
+mod market;
 mod pictures;
 mod pricing;
 mod recommended;
 #[cfg(test)]
 mod regression;
 mod ui;
+mod updates;
 
 use std::borrow::Cow;
 

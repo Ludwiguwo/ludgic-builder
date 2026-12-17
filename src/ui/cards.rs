@@ -55,6 +55,7 @@ impl Builder {
                 .on_click(cx.listener(move |s, _, _, cx| {
                     if draft {
                         s.draft_currency = currency;
+                        s.message = None;
                     } else {
                         s.market = currency;
                     }

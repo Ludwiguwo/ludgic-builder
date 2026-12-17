@@ -1,8 +1,19 @@
 # Ludgic Builder
 
-A native Commander deck builder for Windows, Linux and macOS, built with Rust and [GPUI](https://gpui.rs). Build around a favorite commander or start with one of six complete 100-card decks. Browse real card scans, read Oracle text and plan purchases in EUR or USD. Search, prices, suggestions, deck checks and saving work offline.
+A native Commander deck builder for Windows, Linux and macOS, built with Rust and [GPUI](https://gpui.rs). Generate a 100-card deck from a budget, build around a favorite commander, or start with one of six complete lists. Browse real card scans, read Oracle text and plan purchases in EUR or USD. Search, prices, suggestions, deck checks and saving work offline.
 
 ![Ludgic Builder showing the featured commander and recommended decks](docs/discover.jpg)
+
+## Generate a deck
+
+1. Select **Generate deck**, enter your total budget, and choose EUR or USD.
+2. Keep **Automatic** to let Ludgic choose a commander, or select **Choose commander** and search by name.
+3. Select **Generate deck** to review all 100 cards. Select a card for its scan, rules and prices. **Try another** requests a different automatic commander. **Back** lets you change your choices.
+4. Choose **Save deck** to keep an editable copy. For a deck in progress, **Finish deck** preserves the cards you already chose. **Apply to deck** accepts the preview and **Undo** restores the draft.
+
+![A generated 100-card Teysa Karlov deck within a €50 budget](docs/generate.jpg)
+
+The generator reserves money for every open slot, including lands. It aims for 37 lands and balances colored mana, mana curve, acceleration, card draw, interaction and commander synergies. It only returns fully priced decks that pass the app's single-commander checks and fit your limit. For a very tight budget, try a less expensive commander or a different market. Generation uses heuristics, so review the strategy and mana sources before buying.
 
 ## Browse the card library
 
@@ -31,7 +42,11 @@ Enter a limit when creating a deck or choose **Set budget** in the editor. Choos
 
 ### How prices work
 
-The bundled [Scryfall bulk data](https://scryfall.com/docs/api/bulk-data) snapshot is dated **December 17, 2026**. Each estimate uses the lowest available nonfoil price among eligible English paper printings in that market, with a labeled foil fallback. The scan may depict a different printing. Four cards lack an EUR estimate and eleven lack a USD estimate. Actual prices depend on condition, stock and seller. Shipping and taxes are excluded. Prices update with the bundled catalog.
+Ludgic checks [Scryfall bulk data](https://scryfall.com/docs/api/bulk-data) at launch and every six hours while open. **Check now** in the generator or budget dialog requests an immediate check. A newer daily file downloads in the background (about 56 MB as of December 2026). This request sends no deck information. The app validates both markets, stores the latest prices locally and recalculates estimates and suggestions. A price change invalidates pending generated decks and swap plans for review. Saved card lists stay intact.
+
+If an update fails, Ludgic keeps the last usable prices and retries after 30 minutes. Offline first launches use the included December 17, 2026 prices. The price date is visible in the generator, budget dialog and card details. New cards, rules text and changes to legality require an updated catalog.
+
+Each estimate uses the lowest available nonfoil price among eligible English paper printings in that market, with a labeled foil fallback. The scan may depict a different printing. Actual prices depend on condition, stock and seller. Shipping and taxes are excluded.
 
 ## Recommended decks
 
@@ -76,7 +91,7 @@ The [Build workflow](.github/workflows/build.yml) tests and packages Windows x64
 - The embedded December 17, 2026 catalog contains 32,646 Commander-legal English paper cards and 3,734 solo commander candidates. Legality reflects the snapshot. Check the current [Commander rules](https://magic.wizards.com/en/formats/commander) for changes.
 - Checks cover one commander, 100 cards, printed color identity, singleton limits and common copy exceptions. Paired commanders and selectable identity colors are unsupported. Commanders with Rulebreaker or color-choice text get a manual review warning.
 - Lists autosave as `decks.json` in the platform's local app data directory. No account is needed. The app requests visible card scans from Scryfall using the printing ID. First views require internet access. Previously viewed images can load offline from a bounded local cache. Deck lists stay on the device.
-- Card records come from [Scryfall Oracle Cards and Default Cards](https://scryfall.com/docs/api/bulk-data), including popularity rankings from [EDHREC](https://edhrec.com/). To refresh the data, run `python tools/refresh_catalog.py` with Python 3.10 or later, then run `cargo test --locked` and rebuild.
+- Card records come from [Scryfall Oracle Cards and Default Cards](https://scryfall.com/docs/api/bulk-data), including popularity rankings from [EDHREC](https://edhrec.com/). To rebuild the bundled catalog and its offline starting prices, run `python tools/refresh_catalog.py` with Python 3.10 or later, then run `cargo test --locked` and rebuild.
 - The illustrations for the deck covers and banner were generated for this project. The display typeface is [Spectral](assets/fonts/OFL.txt). Interface icons include Lucide icons through GPUI Component.
 
 Ludgic Builder is unofficial fan content under the [Wizards Fan Content Policy](https://company.wizards.com/en/legal/fancontentpolicy). Wizards of the Coast does not sponsor or endorse this project. Magic card text, names and card images are property of Wizards of the Coast. © Wizards of the Coast LLC.

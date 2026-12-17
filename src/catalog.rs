@@ -1,5 +1,9 @@
 //! Embedded, offline Scryfall Oracle data. See tools/refresh_catalog.py for updates.
-use std::{collections::HashMap, io::Read, sync::OnceLock};
+use std::{
+    collections::HashMap,
+    io::Read,
+    sync::{Arc, OnceLock},
+};
 
 use flate2::read::GzDecoder;
 use serde::Deserialize;
@@ -60,10 +64,13 @@ impl Card {
 
 // Build this immutable index just once, including across windows and test cases.
 #[derive(Clone)]
-pub struct Catalog(&'static Index);
+pub struct Catalog {
+    cards: Arc<Vec<Card>>,
+    index: Arc<Index>,
+    price_date: Arc<str>,
+}
 
 struct Index {
-    cards: Vec<Card>,
     by_name: HashMap<String, usize>,
     search: Vec<SearchEntry>,
 }
@@ -90,7 +97,7 @@ fn normalize(value: &str) -> String {
         .collect()
 }
 
-impl Index {
+impl Catalog {
     fn build() -> Self {
         let data = include_bytes!("../assets/catalog.json.gz");
         let mut json = Vec::new();
@@ -114,39 +121,61 @@ impl Index {
             });
         }
         Self {
-            cards,
-            by_name,
-            search,
+            cards: Arc::new(cards),
+            index: Arc::new(Index { by_name, search }),
+            price_date: SNAPSHOT_DATE.into(),
         }
     }
-}
 
-impl Catalog {
     pub fn load() -> Self {
-        static INDEX: OnceLock<Index> = OnceLock::new();
-        Self(INDEX.get_or_init(Index::build))
+        static BASE: OnceLock<Catalog> = OnceLock::new();
+        BASE.get_or_init(Self::build).clone()
+    }
+
+    pub fn price_date(&self) -> &str {
+        &self.price_date
+    }
+
+    /// Build a consistent price generation off the UI thread. Existing tasks
+    /// retain the old catalog until they finish, and search indexes stay valid.
+    pub(crate) fn repriced(&self, snapshot: &crate::updates::Snapshot) -> Self {
+        let mut cards = self.cards.as_ref().clone();
+        for card in &mut cards {
+            // A card can disappear from the paper market. In that case the
+            // latest price is unknown, even when a prior quote was available.
+            let quote = snapshot.prices.get(&card.name).copied().unwrap_or_default();
+            card.eur_cents = quote.eur_cents;
+            card.usd_cents = quote.usd_cents;
+            card.eur_foil = quote.eur_foil;
+            card.usd_foil = quote.usd_foil;
+        }
+        Self {
+            cards: Arc::new(cards),
+            index: self.index.clone(),
+            price_date: snapshot.date.as_str().into(),
+        }
     }
 
     /// Accept either the full English name or the front face of a multi-face card.
     pub fn get(&self, name: &str) -> Option<&Card> {
-        let index = self.0.by_name.get(&normalize(name))?;
-        Some(&self.0.cards[*index])
+        let index = self.index.by_name.get(&normalize(name))?;
+        Some(&self.cards[*index])
     }
 
     /// Commander-legal cards ordered by EDHREC rank, with unranked cards last.
     pub fn cards(&self) -> &[Card] {
-        &self.0.cards
+        &self.cards
     }
 
     /// Exact name, prefix, other name matches, then type or Oracle text.
     /// The caller can stop after filling the visible results.
     pub fn search(&self, query: &str, commanders_only: bool) -> impl Iterator<Item = &Card> {
         let query = normalize(query);
-        let exact = self.0.by_name.get(&query).copied();
+        let exact = self.index.by_name.get(&query).copied();
         let passes = if query.is_empty() { 1 } else { 3 };
         let matches = (0..passes).flat_map(move |pass| {
             let query = query.clone();
-            self.0
+            self.index
                 .search
                 .iter()
                 .enumerate()
@@ -162,7 +191,7 @@ impl Catalog {
         exact
             .into_iter()
             .chain(matches)
-            .map(|i| &self.0.cards[i])
+            .map(|i| &self.cards[i])
             .filter(move |card| !commanders_only || card.commander)
     }
 }

@@ -6,6 +6,7 @@ description = "An offline-first Magic: The Gathering Commander deck builder"
 publish = false
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 gpui = "=0.2.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

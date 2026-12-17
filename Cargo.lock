@@ -3323,6 +3323,7 @@ name = "ludgic-builder"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "directories",
  "embed-resource",
  "flate2",

@@ -2,8 +2,10 @@ mod budget;
 mod cards;
 mod discover;
 mod editor;
+mod generator;
 mod optimize;
 mod overlays;
+mod prices;
 mod style;
 
 use crate::{
@@ -44,6 +46,7 @@ enum Dialog {
     Card(String),
     Swap(String),
     Budget(usize),
+    Generate(generator::Generator),
     Fit {
         index: usize,
         started: std::time::Instant,
@@ -74,19 +77,29 @@ pub struct Builder {
     gallery: bool,
     card_back: bool,
     affordable: bool,
-    return_to: Option<usize>,
+    return_to: Option<Dialog>,
+    leader_input: Entity<InputState>,
+    prices: crate::updates::Status,
+    prices_persisted: bool,
+    price_task: Option<Task<()>>,
+    build_variant: usize,
     pictures: RefCell<Pictures>,
     message: Option<String>,
     save_error: Option<String>,
     focus: FocusHandle,
 }
 
+fn single_line(window: &mut Window, cx: &mut Context<InputState>) -> InputState {
+    // Enter submits the form. Reject a second newline from IME dispatch,
+    // including when a validation error leaves the field on screen.
+    InputState::new(window, cx).validate(|text, _| !text.contains(['\n', '\r']))
+}
+
 impl Builder {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let query = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search by name, type or rules text")
-        });
-        let title = cx.new(|cx| InputState::new(window, cx).placeholder("Deck name"));
+        let query =
+            cx.new(|cx| single_line(window, cx).placeholder("Search by name, type or rules text"));
+        let title = cx.new(|cx| single_line(window, cx).placeholder("Deck name"));
         cx.subscribe(&query, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.reset_results();
@@ -101,12 +114,22 @@ impl Builder {
             }
         })
         .detach();
-        let budget_input = cx.new(|cx| InputState::new(window, cx).placeholder("No limit"));
+        let leader_input =
+            cx.new(|cx| single_line(window, cx).placeholder("Find a commander by name"));
+        cx.subscribe(&leader_input, |s, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                s.message = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        let budget_input = cx.new(|cx| single_line(window, cx).placeholder("Amount"));
         cx.subscribe_in(&budget_input, window, |s, _, event, w, cx| {
             match event {
                 InputEvent::PressEnter { .. } => match s.dialog {
                     Some(Dialog::Name { .. }) => s.confirm_name(w, cx),
                     Some(Dialog::Budget(_)) => s.confirm_budget(w, cx),
+                    Some(Dialog::Generate(_)) => s.run_generator(w, cx),
                     _ => {}
                 },
                 InputEvent::Change => s.message = None,
@@ -119,8 +142,13 @@ impl Builder {
             Ok(decks) => (decks, None),
             Err(e) => (Vec::new(), Some(e.to_string())),
         };
-        Self {
-            catalog: Catalog::load(),
+        let mut builder = Self {
+            catalog: crate::updates::initial(),
+            leader_input,
+            prices: crate::updates::Status::Checking,
+            prices_persisted: true,
+            price_task: None,
+            build_variant: 0,
             decks,
             page: Page::Discover,
             pane: Pane::Search,
@@ -145,7 +173,9 @@ impl Builder {
             message: None,
             save_error,
             focus: cx.focus_handle(),
-        }
+        };
+        builder.schedule_prices(cx);
+        builder
     }
 
     fn reset_results(&mut self) {
@@ -307,10 +337,10 @@ impl Builder {
         let Some(card) = self.catalog.get(&name) else {
             return;
         };
-        self.return_to = match &self.dialog {
-            Some(Dialog::Preview(i)) => Some(*i),
-            _ => None,
-        };
+        self.return_to = self
+            .dialog
+            .take()
+            .filter(|dialog| matches!(dialog, Dialog::Preview(_) | Dialog::Generate(_)));
         self.dialog = Some(Dialog::Card(card.name.clone()));
         self.card_back = false;
         self.message = None;
@@ -319,18 +349,18 @@ impl Builder {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dialog = self.return_to.take().map(Dialog::Preview);
+        self.dialog = self.return_to.take();
         self.message = None;
         window.focus(&self.focus);
         cx.notify();
     }
 
-    fn nav(&self, cx: &mut Context<Self>) -> Div {
+    fn nav(&self, wide: bool, cx: &mut Context<Self>) -> Div {
         let mut bar = row()
             .h(px(72.))
             .flex_none()
-            .px(px(36.))
-            .gap(px(30.))
+            .px(px(if wide { 36. } else { 18. }))
+            .gap(px(if wide { 26. } else { 15. }))
             .bg(rgb(BAR))
             .border_b_1()
             .border_color(rgb(LINE))
@@ -341,7 +371,7 @@ impl Builder {
                     .gap_3()
                     .mr_6()
                     .child(icon("crest", 36., GOLD))
-                    .child(serif(25.).child("Ludgic Builder"))
+                    .when(wide, |d| d.child(serif(25.).child("Ludgic Builder")))
                     .on_click(cx.listener(|s, _, w, cx| s.go(Page::Discover, w, cx))),
             );
         for (page, image, text) in [
@@ -369,8 +399,16 @@ impl Builder {
             );
         }
         bar.child(space()).child(
-            button("new", "New deck", "plus", true)
-                .on_click(cx.listener(|s, _, w, cx| s.name_dialog(None, false, w, cx))),
+            row()
+                .gap_3()
+                .child(
+                    button("new", "New deck", "plus", false)
+                        .on_click(cx.listener(|s, _, w, cx| s.name_dialog(None, false, w, cx))),
+                )
+                .child(
+                    button("generate", "Generate deck", "cards", true)
+                        .on_click(cx.listener(|s, _, w, cx| s.open_generator(None, w, cx))),
+                ),
         )
     }
 
@@ -415,7 +453,7 @@ impl Render for Builder {
                     s.close(w, cx);
                 }
             }))
-            .child(self.nav(cx))
+            .child(self.nav(wide, cx))
             .when_some(self.save_error.clone(), |d, e| {
                 d.child(
                     div()

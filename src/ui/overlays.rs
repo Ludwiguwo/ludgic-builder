@@ -235,6 +235,7 @@ impl Builder {
         let card = self.catalog.get(name).unwrap();
         let name = card.name.clone();
         let action = match self.page {
+            _ if matches!(self.return_to, Some(Dialog::Generate(_))) => None,
             Page::Edit(_) if self.pane == Pane::Commander && card.commander => Some(
                 button("choose", "Set commander", "crown", true)
                     .on_click(cx.listener(move |s, _, w, cx| s.choose(name.clone(), w, cx))),
@@ -287,7 +288,11 @@ impl Builder {
                 )
             });
         let id = card.image_id.clone();
-        let market = self.currency();
+        let market = if matches!(self.return_to, Some(Dialog::Generate(_))) {
+            self.draft_currency
+        } else {
+            self.currency()
+        };
         let print = format!(
             "{}  ·  #{}",
             card.set_code.to_uppercase(),
@@ -365,7 +370,7 @@ impl Builder {
         row().items_start().gap_5().h(height).child(scan).child(
             col().h_full().flex_1().min_w_0().gap_3().child(body)
                 .child(prices)
-                .child(sub().child(format!("Scryfall  ·  {}  ·  Lowest nonfoil estimate, or foil when flagged. Images may show a different printing.",crate::catalog::SNAPSHOT_DATE)))
+                .child(sub().child(format!("Scryfall  ·  {}  ·  Lowest nonfoil estimate, or foil when flagged. Images may show a different printing.",self.catalog.price_date())))
                 .child(row().gap_2()
                     .child(button("link","Scryfall","external-link",false)
                         .on_click(move |_,_,cx|cx.open_url(&format!("https://scryfall.com/card/{id}"))))
@@ -378,11 +383,13 @@ impl Builder {
             Dialog::Preview(_) | Dialog::Swap(_) => 600.,
             Dialog::Card(_) => 828.,
             Dialog::Budget(_) => 505.,
+            Dialog::Generate(_) => 640.,
             Dialog::Fit { .. } => 760.,
             _ => 482.,
         };
         let body = match dialog {
             Dialog::Budget(i) => self.budget_dialog(*i, cx),
+            Dialog::Generate(form) => self.generator_view(form, height, cx),
             Dialog::Fit { index, swaps, .. } => self.fit_view(*index, swaps.as_deref(), height, cx),
             Dialog::Name { rename, commander } => {
                 let action = if *rename { "Save name" } else { "Create deck" };
@@ -467,7 +474,7 @@ impl Builder {
             }
             Dialog::About => {
                 let data = format!(
-                    "Version {}   ·   Scryfall catalog and prices from {}. Popularity rankings from EDHREC.",
+                    "Version {}   ·   Scryfall card catalog from {}. Popularity rankings from EDHREC.",
                     env!("CARGO_PKG_VERSION"),
                     crate::catalog::SNAPSHOT_DATE
                 );
@@ -479,6 +486,8 @@ impl Builder {
                     .child(sub().child(data))
                     .child(sub().child(notice))
                     .child(sub().child(privacy))
+                    .child(sub().child("Scryfall prices are checked at launch and every six hours. Updated paper prices download automatically."))
+                    .child(self.price_status(cx))
             }
         };
         div()

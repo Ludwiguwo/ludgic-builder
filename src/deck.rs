@@ -44,11 +44,11 @@ impl Suggestion {
     }
 }
 
-fn front_type(card: &Card) -> &str {
+pub(crate) fn front_type(card: &Card) -> &str {
     card.type_line.split(" // ").next().unwrap_or_default()
 }
 
-fn is_land(card: &Card) -> bool {
+pub(crate) fn is_land(card: &Card) -> bool {
     front_type(card)
         .split_whitespace()
         .any(|word| word == "Land")
@@ -56,7 +56,7 @@ fn is_land(card: &Card) -> bool {
 
 // Ignore supertypes when matching a replacement. For example, a legendary
 // artifact creature can fill the same slot as another creature.
-fn main_type(card: &Card) -> &str {
+pub(crate) fn main_type(card: &Card) -> &str {
     front_type(card)
         .split(" — ")
         .next()
@@ -64,7 +64,7 @@ fn main_type(card: &Card) -> &str {
         .unwrap_or_default()
 }
 
-fn in_identity(card: &Card, commander: &Card) -> bool {
+pub(crate) fn in_identity(card: &Card, commander: &Card) -> bool {
     card.colors.chars().all(|c| commander.colors.contains(c))
 }
 
@@ -165,6 +165,14 @@ impl Deck {
 
     // Validate saved and imported decks independently of the editor's add checks.
     pub fn issues(&self, catalog: &Catalog) -> Vec<String> {
+        self.check(catalog, true)
+    }
+
+    pub(crate) fn partial_issues(&self, catalog: &Catalog) -> Vec<String> {
+        self.check(catalog, false)
+    }
+
+    fn check(&self, catalog: &Catalog, require_full: bool) -> Vec<String> {
         let mut issues = Vec::new();
         let commander = catalog.get(&self.commander);
         if self.commander.is_empty() {
@@ -180,7 +188,7 @@ impl Deck {
             issues.push("This commander has special deck-building rules. Standard checks use only its printed colors. Review the list manually.".into());
         }
         let count = self.count();
-        if count != 100 {
+        if require_full && count != 100 {
             issues.push(format!(
                 "The deck needs 100 cards including its commander ({count}/100)."
             ));
@@ -238,14 +246,14 @@ impl Deck {
     }
 }
 
-fn mentions(text: &str, terms: &[&str]) -> bool {
+pub(crate) fn mentions(text: &str, terms: &[&str]) -> bool {
     terms.iter().any(|term| text.contains(term))
 }
 
 // A card may fill several roles. These heuristics inform suggestions only.
 const ROLES: [&str; 3] = ["Mana ramp", "Card draw", "Interaction"];
 
-fn roles(text: &str) -> [bool; 3] {
+pub(crate) fn roles(text: &str) -> [bool; 3] {
     [
         text.contains("{t}: add ")
             || (text.contains("search your library")
@@ -280,8 +288,8 @@ fn roles(text: &str) -> [bool; 3] {
     ]
 }
 
-type Theme = (&'static str, &'static [&'static str]);
-const THEMES: &[Theme] = &[
+pub(crate) type Theme = (&'static str, &'static [&'static str]);
+pub(crate) const THEMES: &[Theme] = &[
     (
         "Landfall",
         &["landfall", "additional land", "land you control enters"],
