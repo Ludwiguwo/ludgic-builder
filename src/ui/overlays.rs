@@ -1,12 +1,10 @@
 use super::*;
 
 impl Builder {
-    fn preview(&self, i: usize, height: Pixels, cx: &mut Context<Self>) -> Div {
-        let r = &RECIPES[i];
-        let deck = Deck {
-            currency: self.market,
-            ..r.deck()
-        };
+    fn preview(&self, preview: &Preview, height: Pixels, cx: &mut Context<Self>) -> Div {
+        let i = preview.index;
+        let r = preview.shelf.recipe(i);
+        let deck = &preview.deck;
         let stats = deck.stats(&self.catalog);
         let card = self.catalog.get(r.commander).unwrap();
         let list = col()
@@ -27,85 +25,157 @@ impl Builder {
                     .border_b_1()
                     .border_color(rgb(LINE))
                     .child(sub().w(px(25.)).child(format!("{n}×")))
-                    .child(div().truncate().child(name.clone()))
-                    .child(space())
+                    .child(div().min_w_0().flex_1().truncate().child(name.clone()))
                     .child(cost(card))
                     .child(
                         sub()
-                            .w(px(90.))
+                            .w(px(74.))
                             .text_right()
                             .text_color(rgb(GOLD))
                             .child(cards::quote(card, deck.currency)),
                     )
                     .on_click(cx.listener(move |s, _, w, cx| s.inspect(inspect.clone(), w, cx)))
             }));
-        col()
-            .h(height.min(px(636.)))
+        let mut guide = col()
+            .id(("deck-guide", i))
+            .w(px(314.))
+            .flex_none()
+            .h_full()
             .gap_3()
+            .overflow_y_scroll()
             .child(
                 div()
                     .relative()
                     .flex_none()
                     .w_full()
-                    .h(px(128.))
+                    .h(px(if height < px(520.) { 128. } else { 194. }))
                     .rounded_md()
                     .overflow_hidden()
-                    .child(picture(cover(i)).rounded_md()),
-            )
-            .child(
-                row()
-                    .gap_3()
-                    .child(serif(25.).child(r.title))
-                    .child(space())
-                    .child(mana(&card.colors, 21.)),
-            )
-            .child(
-                row()
-                    .id("preview-commander")
-                    .cursor_pointer()
-                    .gap_2()
-                    .text_color(rgb(GOLD))
-                    .child(format!("{}   ·   {}", r.commander, r.archetype))
-                    .child(icon("chevron-right", 16., GOLD))
-                    .child(space())
-                    .child(sub().child(cards::quote(card, deck.currency)))
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        s.inspect(RECIPES[i].commander.to_owned(), w, cx)
-                    })),
-            )
-            .child(sub().child(r.description))
-            .child(
-                row()
-                    .justify_between()
-                    .child(sub().child(format!("{} estimate", deck.currency.source())))
+                    .child(self.artwork(r.commander, cx))
                     .child(
-                        div()
-                            .text_color(rgb(GOLD))
-                            .child(cards::total_label(&deck, &self.catalog)),
+                        pill(format!("Art by {}", card.artist))
+                            .absolute()
+                            .left_2()
+                            .bottom_2(),
                     ),
             )
             .child(
                 row()
                     .justify_between()
-                    .child(label().child("DECK LIST"))
-                    .child(sub().child(format!(
-                        "100 cards   ·   {} lands   ·   {:.2} average mana",
-                        stats.lands, stats.average
-                    ))),
+                    .gap_2()
+                    .child(serif(25.).child(r.title))
+                    .child(mana(&card.colors, 19.)),
             )
-            .child(list)
+            .child(
+                row()
+                    .id("preview-commander")
+                    .cursor_pointer()
+                    .gap_1()
+                    .text_color(rgb(GOLD))
+                    .hover(|d| d.text_color(rgb(TEXT)))
+                    .child(div().flex_1().child(r.commander))
+                    .child(icon("chevron-right", 16., GOLD))
+                    .child(sub().child(cards::quote(card, deck.currency)))
+                    .on_click(
+                        cx.listener(move |s, _, w, cx| s.inspect(r.commander.to_owned(), w, cx)),
+                    ),
+            )
+            .child(divider())
+            .child(label().child(r.archetype.to_uppercase()))
+            .child(div().flex_none().line_height(px(21.)).child(r.description));
+        guide = match preview.shelf {
+            Shelf::Recommended => guide,
+            Shelf::Starters => {
+                let starter = &crate::starters::STARTERS[i];
+                guide.child(label().child("YOUR OPENING HAND"))
+                    .child(sub().flex_none().text_color(rgb(TEXT)).child(starter.opening))
+                    .child(label().child("PLAYING THE DECK"))
+                    .child(sub().flex_none().text_color(rgb(TEXT)).child(starter.tip))
+                    .when(preview.adapted,|d|d.child(sub().flex_none().text_color(rgb(GOLD))
+                        .child("Budget version · Cards changed to meet your limit. Review the list before buying.")))
+            }
+            Shelf::Meta => {
+                let entry = &crate::meta::META[i];
+                guide
+                    .child(divider())
+                    .child(
+                        row()
+                            .gap_3()
+                            .child(pill(entry.place).text_color(rgb(GOLD)))
+                            .child(sub().child(entry.date)),
+                    )
+                    .child(div().child(entry.event))
+                    .child(sub().child(format!("Pilot   ·   {}", entry.pilot)))
+                    .child(
+                        button(
+                            "tournament",
+                            "Result on Drawstep Daily",
+                            "external-link",
+                            false,
+                        )
+                        .on_click(move |_, _, cx| cx.open_url(entry.url)),
+                    )
+            }
+        };
+        let copy = deck.clone();
+        let save = deck.clone();
+        col()
+            .h(height.min(px(680.)))
+            .gap_4()
+            .child(
+                row()
+                    .items_start()
+                    .min_h_0()
+                    .flex_1()
+                    .gap_6()
+                    .child(guide)
+                    .child(
+                        col()
+                            .h_full()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_3()
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .child(label().child("DECK LIST"))
+                                    .child(sub().child(format!(
+                                        "100 cards   ·   {} lands   ·   {:.2} average mana",
+                                        stats.lands, stats.average
+                                    ))),
+                            )
+                            .child(divider())
+                            .child(list),
+                    ),
+            )
+            .child(divider())
             .child(
                 row()
                     .gap_3()
-                    .justify_end()
+                    .child(
+                        col()
+                            .gap_1()
+                            .child(sub().child(format!(
+                                "{} estimate   ·   100 cards",
+                                deck.currency.source()
+                            )))
+                            .child(
+                                row()
+                                    .gap_1()
+                                    .text_size(px(18.))
+                                    .text_color(rgb(GOLD))
+                                    .child(cards::total_label(deck, &self.catalog))
+                                    .when_some(deck.budget_cents, |d, limit| {
+                                        d.child(format!("  /  {}", deck.currency.format(limit)))
+                                    }),
+                            ),
+                    )
+                    .child(space())
                     .child(
                         button("copy", "Copy list", "copy", false).on_click(cx.listener(
                             move |s, _, w, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(library::export(
-                                    &Deck {
-                                        currency: s.market,
-                                        ..RECIPES[i].deck()
-                                    },
+                                    &copy,
                                 )));
                                 s.close(w, cx);
                                 s.message = Some("Deck list copied to the clipboard.".into());
@@ -115,14 +185,7 @@ impl Builder {
                     .child(
                         button("build", "Build this deck", "plus", true).on_click(cx.listener(
                             move |s, _, w, cx| {
-                                s.create(
-                                    Deck {
-                                        currency: s.market,
-                                        ..RECIPES[i].deck()
-                                    },
-                                    w,
-                                    cx,
-                                );
+                                s.create(save.clone(), w, cx);
                             },
                         )),
                     ),
@@ -366,7 +429,8 @@ impl Builder {
                     })
                     .child(space())
                     .child(sub().child(print)),
-            );
+            )
+            .child(sub().child(format!("Art by {}", card.artist)));
         row().items_start().gap_5().h(height).child(scan).child(
             col().h_full().flex_1().min_w_0().gap_3().child(body)
                 .child(prices)
@@ -380,7 +444,8 @@ impl Builder {
     pub(super) fn overlay(&self, dialog: &Dialog, window: &Window, cx: &mut Context<Self>) -> Div {
         let height = window.viewport_size().height - px(150.);
         let width = match dialog {
-            Dialog::Preview(_) | Dialog::Swap(_) => 600.,
+            Dialog::Preview(_) => 828.,
+            Dialog::Swap(_) => 600.,
             Dialog::Card(_) => 828.,
             Dialog::Budget(_) => 505.,
             Dialog::Generate(_) => 640.,
@@ -444,7 +509,7 @@ impl Builder {
                     .child(sub().child(prompt))
                     .child(row().gap_3().justify_end().child(cancel).child(delete))
             }
-            Dialog::Preview(i) => self.preview(*i, height, cx),
+            Dialog::Preview(preview) => self.preview(preview, height, cx),
             Dialog::Card(name) => self.detail(name, height, cx),
             Dialog::Swap(name) => self.swap_list(name, height, cx),
             Dialog::Import => {

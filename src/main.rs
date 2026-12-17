@@ -9,11 +9,14 @@ mod generate;
 mod generation_tests;
 mod library;
 mod market;
+mod meta;
 mod pictures;
 mod pricing;
 mod recommended;
 #[cfg(test)]
 mod regression;
+mod starter_finder;
+mod starters;
 mod ui;
 mod updates;
 
@@ -21,6 +24,8 @@ use std::borrow::Cow;
 
 use gpui::*;
 use gpui_component::{Root, Theme, ThemeMode};
+
+static COVERS: &[(&str, &[u8])] = include!("../assets/art/manifest.rs");
 
 struct Assets;
 
@@ -36,13 +41,12 @@ impl AssetSource for Assets {
             "icons/B.svg" => include_bytes!("../assets/icons/B.svg"),
             "icons/R.svg" => include_bytes!("../assets/icons/R.svg"),
             "icons/G.svg" => include_bytes!("../assets/icons/G.svg"),
-            "art/featured.jpg" => include_bytes!("../assets/art/featured.jpg"),
-            "art/0.jpg" => include_bytes!("../assets/art/0.jpg"),
-            "art/1.jpg" => include_bytes!("../assets/art/1.jpg"),
-            "art/2.jpg" => include_bytes!("../assets/art/2.jpg"),
-            "art/3.jpg" => include_bytes!("../assets/art/3.jpg"),
-            "art/4.jpg" => include_bytes!("../assets/art/4.jpg"),
-            "art/5.jpg" => include_bytes!("../assets/art/5.jpg"),
+            path if path.starts_with("art/") => {
+                return Ok(COVERS
+                    .iter()
+                    .find(|(id, _)| *id == &path[4..])
+                    .map(|(_, bytes)| Cow::Borrowed(*bytes)));
+            }
             _ => return gpui_component_assets::Assets.load(path),
         };
         Ok(Some(Cow::Borrowed(data)))

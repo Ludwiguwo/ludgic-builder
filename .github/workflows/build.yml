@@ -18,12 +18,16 @@ jobs:
         include:
           - os: windows-2025
             artifact: ludgic-builder-windows-x64.zip
+            package: ludgic-builder-windows-x64.exe
           - os: ubuntu-24.04
             artifact: ludgic-builder-linux-x64.tar.gz
+            package: ludgic-builder-linux-x86_64.AppImage
           - os: macos-15
             artifact: ludgic-builder-macos-arm64.zip
+            package: ludgic-builder-macos-arm64.dmg
     env:
       ARTIFACT: ${{ matrix.artifact }}
+      PACKAGE: ${{ matrix.package }}
       RUSTUP_TOOLCHAIN: stable
       CARGO_TERM_COLOR: always
 
@@ -71,7 +75,9 @@ jobs:
       - name: Package Windows executable
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -LiteralPath target/release/ludgic-builder.exe -DestinationPath $env:ARTIFACT
+        run: |
+          Copy-Item -LiteralPath target/release/ludgic-builder.exe -Destination $env:PACKAGE
+          Compress-Archive -LiteralPath target/release/ludgic-builder.exe -DestinationPath $env:ARTIFACT
 
       - name: Package Linux executable
         if: runner.os == 'Linux'
@@ -110,9 +116,40 @@ jobs:
           codesign --verify --strict "$app"
           ditto -c -k --keepParent "$app" "$ARTIFACT"
 
-      # Each platform already produced a single archive with the right file modes.
-      - uses: actions/upload-artifact@v7
+      - name: Upload archive
+        uses: actions/upload-artifact@v7
         with:
           path: ${{ matrix.artifact }}
+          archive: false
+          if-no-files-found: error
+
+      - name: Build and verify Linux AppImage
+        if: runner.os == 'Linux'
+        run: bash tools/package-appimage.sh "$PACKAGE"
+
+      - name: Build and verify macOS disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          stage=$(mktemp -d "$RUNNER_TEMP/dmg.XXXXXX")
+          mountpoint=$(mktemp -d "$RUNNER_TEMP/volume.XXXXXX")
+          app="Ludgic Builder.app"
+          ditto "target/release/$app" "$stage/$app"
+          ln -s /Applications "$stage/Applications"
+          hdiutil create -volname "Ludgic Builder" -fs HFS+ -format UDZO -srcfolder "$stage" "$PACKAGE"
+          hdiutil verify "$PACKAGE"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "$PACKAGE"
+          trap 'hdiutil detach "$mountpoint"' EXIT
+          test "$(readlink "$mountpoint/Applications")" = /Applications
+          codesign --verify --strict "$mountpoint/$app"
+          binary="$app/Contents/MacOS/ludgic-builder"
+          test -x "$mountpoint/$binary"
+          cmp "target/release/$binary" "$mountpoint/$binary"
+          lipo "$mountpoint/$binary" -verify_arch arm64
+
+      - name: Upload standalone package
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ matrix.package }}
           archive: false
           if-no-files-found: error

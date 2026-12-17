@@ -217,3 +217,44 @@ fn special_commanders_prompt_for_manual_review() {
         "10/10"
     );
 }
+
+#[test]
+fn offline_covers_match_the_catalog_printings_and_artist_credits() {
+    let catalog = Catalog::load();
+    let mut ids = std::collections::HashSet::new();
+    for recipe in RECIPES
+        .iter()
+        .chain(crate::starters::STARTERS.iter().map(|s| &s.recipe))
+        .chain(crate::meta::META.iter().map(|m| &m.recipe))
+    {
+        let card = catalog.get(recipe.commander).unwrap();
+        assert!(!card.artist.trim().is_empty(), "{}", recipe.commander);
+        ids.insert(card.image_id.as_str());
+        let (_, image) = crate::COVERS
+            .iter()
+            .find(|(id, _)| *id == card.image_id)
+            .unwrap_or_else(|| panic!("Run tools/refresh_covers.py for {}", recipe.commander));
+        assert!(image.starts_with(&[0xff, 0xd8]) && image.ends_with(&[0xff, 0xd9]));
+    }
+    assert_eq!(ids.len(), crate::COVERS.len());
+}
+
+#[test]
+fn starter_budget_versions_survive_export_and_fit_both_markets() {
+    let catalog = &Catalog::load();
+    for market in [crate::pricing::Currency::Eur, crate::pricing::Currency::Usd] {
+        let results = crate::starter_finder::find(catalog, market, Some(800), None);
+        assert!(results.iter().any(|entry| entry.adapted));
+        for found in results {
+            let deck = found.deck;
+            assert_eq!(deck.count(), 100);
+            assert!(deck.issues(catalog).is_empty());
+            assert!(found.cost <= 800);
+            assert_eq!(deck.budget_cents, Some(800));
+            assert_eq!(crate::pricing::estimate(&deck, catalog).missing, 0);
+            let restored = crate::library::import(&crate::library::export(&deck), catalog).unwrap();
+            assert_eq!(restored.cards, deck.cards);
+            assert_eq!(restored.commander, deck.commander);
+        }
+    }
+}

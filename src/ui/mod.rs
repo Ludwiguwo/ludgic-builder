@@ -8,6 +8,8 @@ mod overlays;
 mod prices;
 mod style;
 
+use discover::{Preview, Shelf};
+
 use crate::{
     catalog::{Card, Catalog},
     deck::{Deck, Suggestion},
@@ -42,7 +44,7 @@ enum Dialog {
         rename: bool,
     },
     Remove(usize),
-    Preview(usize),
+    Preview(Box<Preview>),
     Card(String),
     Swap(String),
     Budget(usize),
@@ -65,6 +67,11 @@ pub struct Builder {
     previous: Vec<Deck>,
     picks: Vec<Suggestion>,
     featured: usize,
+    shelf: Shelf,
+    starter_input: Entity<InputState>,
+    starter_style: Option<usize>,
+    starter_matches: Vec<crate::starter_finder::Match>,
+    starter_task: Option<Task<()>>,
     color: Option<char>,
     leaders_only: bool,
     query: Entity<InputState>,
@@ -123,6 +130,13 @@ impl Builder {
             }
         })
         .detach();
+        let starter_input = cx.new(|cx| single_line(window, cx).placeholder("No limit"));
+        cx.subscribe(&starter_input, |s, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                s.refresh_starters(cx);
+            }
+        })
+        .detach();
         let budget_input = cx.new(|cx| single_line(window, cx).placeholder("Amount"));
         cx.subscribe_in(&budget_input, window, |s, _, event, w, cx| {
             match event {
@@ -156,6 +170,11 @@ impl Builder {
             previous: vec![],
             picks: vec![],
             featured: 0,
+            shelf: Shelf::Recommended,
+            starter_input,
+            starter_style: None,
+            starter_matches: Vec::new(),
+            starter_task: None,
             color: None,
             leaders_only: false,
             query,

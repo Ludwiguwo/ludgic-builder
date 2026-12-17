@@ -44,6 +44,16 @@ cargo build --release --locked
 ./target/release/ludgic-builder
 ```
 
+To package the release binary on Ubuntu x86_64, run the following with `curl`
+installed. The [packaging script](../tools/package-appimage.sh) checks the
+SHA-256 hashes of appimagetool 1.9.1 and the 20251108 runtime. It extracts the
+finished image and checks the launcher, binary, desktop entry, icon and shared
+libraries without FUSE or a graphical session.
+
+```bash
+bash tools/package-appimage.sh target/release/ludgic-builder-linux-x86_64.AppImage
+```
+
 ## macOS
 
 Install the full Xcode app and open it once to finish setup. GPUI uses Xcode's
@@ -71,24 +81,35 @@ then run the Bash commands from the **Bundle and ad hoc sign the macOS app**
 step in the [build workflow](../.github/workflows/build.yml). Launch it with
 `open "target/release/Ludgic Builder.app"`.
 
-## Download a CI build
+## Download a test build
 
-The **Build** workflow runs on pushes and pull requests. To start one manually,
-choose **Actions → Build → Run workflow** on GitHub. Each successful job uploads
-one archive under **Artifacts** on the run summary. The workflow never publishes
-a GitHub Release.
+Open **Actions → Build** on GitHub, select the run for your commit and scroll to
+**Artifacts**. The workflow runs on pushes, pull requests and manual starts.
+Each successful job uploads a standalone file and an archive for testing.
+The workflow has read-only repository access and never publishes a GitHub Release.
 
-| Download | How to run |
+| Standalone download | How to run |
+| --- | --- |
+| `ludgic-builder-windows-x64.exe` | Open the executable directly on Windows x64. |
+| `ludgic-builder-linux-x86_64.AppImage` | Run `chmod +x ludgic-builder-linux-x86_64.AppImage`, then `./ludgic-builder-linux-x86_64.AppImage`. |
+| `ludgic-builder-macos-arm64.dmg` | On Apple silicon, open the disk image, drag **Ludgic Builder** onto **Applications**, then eject the image. |
+
+The AppImage bundles the XKB keyboard libraries. It still needs a compatible
+Linux desktop and Vulkan driver. If FUSE is unavailable, run
+`./ludgic-builder-linux-x86_64.AppImage --appimage-extract-and-run`.
+
+The DMG and ZIP contain the same ad hoc signed app. CI verifies the disk image,
+mounts it read-only and checks the Applications link, signature and arm64 binary.
+Apple has not notarized the app. If Gatekeeper blocks it, use the local build
+instructions above.
+
+| Archive download | How to run |
 | --- | --- |
 | `ludgic-builder-windows-x64.zip` | Extract the ZIP and open `ludgic-builder.exe`. |
 | `ludgic-builder-linux-x64.tar.gz` | Run `tar -xzf ludgic-builder-linux-x64.tar.gz` and then `./ludgic-builder` on a compatible Linux desktop. |
 | `ludgic-builder-macos-arm64.zip` | On Apple silicon, extract the ZIP in Finder and open `Ludgic Builder.app`. |
 
-Linux builds link against the Ubuntu 24.04 system libraries. If launch fails,
+Linux builds target Ubuntu 24.04. If the binary from the tarball fails to launch,
 run `ldd ./ludgic-builder` to identify missing libraries. On Ubuntu, install
 `libxkbcommon-x11-0` if `libxkbcommon-x11.so.0` is missing. For older distributions,
 build locally.
-
-The macOS app has an ad hoc signature and
-hasn't been notarized by Apple. Gatekeeper may block the downloaded app. In that
-case, use the local build instructions above.

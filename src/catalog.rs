@@ -26,6 +26,9 @@ pub struct Card {
     pub commander: bool,
     /// Scryfall printing UUID for the selected English paper scan.
     pub image_id: String,
+    /// Illustration credits for the actual printing displayed.
+    pub artist: String,
+    pub back_artist: Option<String>,
     /// The same printing UUID for a distinct scan on the back of a card.
     pub back_image_id: Option<String>,
     pub set_code: String,
@@ -51,6 +54,9 @@ impl Card {
                     .unwrap_or_default()
                     .to_owned()
             };
+            if back && let Some(artist) = &self.back_artist {
+                face.artist.clone_from(artist);
+            }
             face.name = section(&self.name, " // ");
             face.type_line = section(&self.type_line, " // ");
             face.mana_cost = section(&self.mana_cost, " // ");

@@ -18,6 +18,7 @@ const QUEUE_LIMIT: usize = 32;
 const DOWNLOADS: usize = 2;
 const MEMORY_LIMIT: usize = 96;
 const NORMAL_LIMIT: usize = 24;
+const ART_LIMIT: usize = 24;
 const MAX_JPEG: u64 = 1 << 20;
 const BUCKET_BYTES: u64 = 1 << 20;
 
@@ -25,6 +26,8 @@ const BUCKET_BYTES: u64 = 1 << 20;
 pub enum Size {
     Small,
     Normal,
+    /// Illustration only. Never interchangeable with a card scan.
+    Art,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +62,7 @@ impl Key {
         match self.size {
             Size::Small => "small",
             Size::Normal => "normal",
+            Size::Art => "art_crop",
         }
     }
 
@@ -124,15 +128,18 @@ impl State {
         if let Some(image) = self.hit(&key) {
             return Some(image);
         }
-        // A thumbnail can fill the preview until the normal image arrives.
-        let alternate = Key {
-            size: match key.size {
-                Size::Small => Size::Normal,
-                Size::Normal => Size::Small,
-            },
-            ..key.clone()
+        // Only full-card scans can substitute for each other on the same face.
+        let fallback = match key.size {
+            Size::Small => self.hit(&Key {
+                size: Size::Normal,
+                ..key.clone()
+            }),
+            Size::Normal => self.hit(&Key {
+                size: Size::Small,
+                ..key.clone()
+            }),
+            Size::Art => None,
         };
-        let fallback = self.hit(&alternate);
         if (key.size == Size::Small && fallback.is_some())
             || self.active.iter().any(|job| job.key == key)
             || self
@@ -182,20 +189,19 @@ impl State {
         self.active.retain(|other| other.key != job.key);
         match result {
             Outcome::Ready(image) => {
-                // A decoded normal scan takes roughly 15 times the space of a thumbnail.
-                let full = job.key.size == Size::Normal
-                    && self
-                        .images
-                        .iter()
-                        .filter(|(k, _)| k.size == Size::Normal)
-                        .count()
-                        >= NORMAL_LIMIT;
+                // Large images use independent limits within the shared LRU.
+                // Browsing decks shouldn't evict every full-card preview.
+                let size = job.key.size;
+                let limit = match size {
+                    Size::Small => None,
+                    Size::Normal => Some(NORMAL_LIMIT),
+                    Size::Art => Some(ART_LIMIT),
+                };
                 self.images.push_back((job.key, image));
-                if full {
-                    let oldest = self
-                        .images
-                        .iter()
-                        .position(|(k, _)| k.size == Size::Normal)?;
+                if limit.is_some_and(|max| {
+                    self.images.iter().filter(|(k, _)| k.size == size).count() > max
+                }) {
+                    let oldest = self.images.iter().position(|(k, _)| k.size == size)?;
                     return self.images.remove(oldest).map(|(_, image)| image);
                 }
                 if self.images.len() > MEMORY_LIMIT {
@@ -231,7 +237,8 @@ impl Pictures {
         Self::default()
     }
 
-    /// Safe to call from render. A miss returns a same-face preview or None.
+    /// Safe to call from render. A scan miss can return a same-face preview.
+    /// An artwork miss always returns None until the actual crop is available.
     pub fn get<V: 'static>(
         &mut self,
         id: &str,
@@ -378,7 +385,12 @@ fn prune(dir: &Path, budget: u64) -> io::Result<()> {
         };
         if !matches!(
             suffix,
-            "-front-small.jpg" | "-back-small.jpg" | "-front-normal.jpg" | "-back-normal.jpg"
+            "-front-small.jpg"
+                | "-back-small.jpg"
+                | "-front-normal.jpg"
+                | "-back-normal.jpg"
+                | "-front-art_crop.jpg"
+                | "-back-art_crop.jpg"
         ) || !Key::valid_id(id)
         {
             continue;
@@ -455,9 +467,48 @@ mod tests {
     }
 
     #[test]
+    fn artwork_and_scans_never_substitute_for_one_another() {
+        let now = Instant::now();
+        let art = Key::new(ID, false, Size::Art).unwrap();
+        let back = Key::new(ID, true, Size::Art).unwrap();
+        let scan = Arc::new(Image::empty());
+        let crop = Arc::new(Image::empty());
+        let mut state = State::default();
+        for size in [Size::Small, Size::Normal] {
+            state
+                .images
+                .push_back((Key::new(ID, false, size).unwrap(), scan.clone()));
+        }
+        for _ in 0..3 {
+            assert!(state.request(art.clone(), now).is_none());
+        }
+        assert_eq!(state.waiting.len(), 1);
+        let job = state.start(now).unwrap();
+        assert_eq!(job.key, art);
+        assert!(state.request(art.clone(), now).is_none());
+        assert!(state.waiting.is_empty());
+        state.finish(job, Outcome::Ready(crop.clone()), now);
+        assert!(Arc::ptr_eq(&state.request(art, now).unwrap(), &crop));
+        assert!(state.request(back, now).is_none());
+        state.images.retain(|(key, _)| key.size == Size::Art);
+        for size in [Size::Small, Size::Normal] {
+            assert!(
+                state
+                    .request(Key::new(ID, false, size).unwrap(), now)
+                    .is_none()
+            );
+        }
+        assert_eq!(state.waiting.len(), 3);
+    }
+
+    #[test]
     fn printing_urls_and_paths_distinguish_faces_and_sizes() {
         let mut paths = std::collections::HashSet::new();
-        for (size, name) in [(Size::Small, "small"), (Size::Normal, "normal")] {
+        for (size, name) in [
+            (Size::Small, "small"),
+            (Size::Normal, "normal"),
+            (Size::Art, "art_crop"),
+        ] {
             for (back, face) in [(false, "front"), (true, "back")] {
                 let key = Key::new(&ID.to_uppercase(), back, size).unwrap();
                 assert_eq!(
@@ -609,6 +660,34 @@ mod tests {
     }
 
     #[test]
+    fn art_limit_evicts_only_the_least_recently_used_crop() {
+        let now = Instant::now();
+        let mut state = State::default();
+        let image = Arc::new(Image::empty());
+        let normal = Key::new(ID, false, Size::Normal).unwrap();
+        state.images.push_back((normal.clone(), image.clone()));
+        let art = |i| Key {
+            size: Size::Art,
+            ..card(i)
+        };
+        for i in 0..=ART_LIMIT {
+            if i == ART_LIMIT {
+                assert!(state.request(art(0), now).is_some());
+            }
+            let job = Job {
+                key: art(i),
+                source: Source::Disk,
+            };
+            let evicted = state.finish(job, Outcome::Ready(image.clone()), now);
+            assert_eq!(evicted.is_some(), i == ART_LIMIT);
+        }
+        assert_eq!(state.images.len(), ART_LIMIT + 1);
+        assert!(state.hit(&normal).is_some());
+        assert!(state.hit(&art(0)).is_some());
+        assert!(state.hit(&art(1)).is_none());
+    }
+
+    #[test]
     fn malformed_or_oversized_jpegs_are_rejected_before_decode() {
         let bytes = include_bytes!("../assets/art/0.jpg");
         let start = bytes
@@ -623,7 +702,7 @@ mod tests {
     }
 
     #[test]
-    fn disk_cache_replaces_corrupt_files_and_prunes_only_managed_scans() {
+    fn disk_cache_replaces_corrupt_files_and_prunes_only_managed_pictures() {
         let temp = tempfile::tempdir().unwrap();
         let path = card(1).path(temp.path());
         let dir = path.parent().unwrap();
@@ -636,10 +715,22 @@ mod tests {
         assert!(read_cached(&path).is_none());
         store(&path, bytes).unwrap();
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        let crops = [false, true].map(|back| {
+            let key = Key {
+                back,
+                size: Size::Art,
+                ..card(1)
+            };
+            let crop = key.path(temp.path());
+            store(&crop, bytes).unwrap();
+            assert_eq!(read_cached(&crop).unwrap(), bytes.as_slice());
+            crop
+        });
         let other = dir.join("other.jpg");
         fs::write(&other, "keep").unwrap();
         prune(dir, 0).unwrap();
         assert!(!path.exists());
+        assert!(crops.iter().all(|crop| !crop.exists()));
         assert!(other.exists());
     }
 }

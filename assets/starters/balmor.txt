@@ -1,0 +1,74 @@
+1 Third Path Iconoclast
+1 Talrand, Sky Summoner
+1 Murmuring Mystic
+1 Guttersnipe
+1 Young Pyromancer
+1 Firebrand Archer
+1 Electrostatic Infantry
+1 Kiln Fiend
+1 Wee Dragonauts
+1 Jeskai Windscout
+1 Monastery Swiftspear
+1 Sprite Dragon
+1 Goblin Wizardry
+1 Festival Crasher
+1 Spellgorger Weird
+1 Blisterspit Gremlin
+1 Spellweaver Eternal
+1 Ghitu Amplifier
+1 Tolarian Terror
+1 Goblin Electromancer
+1 Spellheart Chimera
+1 Izzet Signet
+1 Sky Diamond
+1 Fire Diamond
+1 Izzet Locket
+1 Izzet Keyrune
+1 Mind Stone
+1 Commander's Sphere
+1 Dragon Fodder
+1 Krenko's Command
+1 Hordeling Outburst
+1 Goblin War Party
+1 Forbidden Friendship
+1 Make Mischief
+1 You See a Pair of Goblins
+1 Opt
+1 Sleight of Hand
+1 Crash Through
+1 Warlord's Fury
+1 Expedite
+1 Renegade Tactics
+1 Thrill of Possibility
+1 Tormenting Voice
+1 Cathartic Reunion
+1 Radical Idea
+1 Winged Words
+1 Divination
+1 Strategic Planning
+1 Chart a Course
+1 Treasure Cruise
+1 Shock
+1 Lightning Strike
+1 Abrade
+1 Into the Roil
+1 Blink of an Eye
+1 Negate
+1 Essence Scatter
+1 Unsummon
+1 Shore Up
+1 Keep Safe
+1 Dynacharge
+1 Sure Strike
+1 Trumpet Blast
+1 Fists of Flame
+1 Command Tower
+1 Izzet Guildgate
+1 Swiftwater Cliffs
+1 Temple of Epiphany
+1 Highland Lake
+1 Izzet Boilerworks
+1 Prismari Campus
+1 Evolving Wilds
+13 Island
+14 Mountain

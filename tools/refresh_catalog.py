@@ -124,6 +124,8 @@ def image_details(printing):
         flavors = list(filter(None, flavors))
     return {
         "image_id": uuid,
+        "artist": faces[0].get("artist") or printing.get("artist", ""),
+        "back_artist": faces[1].get("artist") if len(faces) > 1 else None,
         "back_image_id": uuid if len(faces) == 2 else None,
         "set_code": printing["set"],
         "collector_number": printing["collector_number"],

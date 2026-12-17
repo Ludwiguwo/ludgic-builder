@@ -144,9 +144,6 @@ pub fn cost(card: &crate::catalog::Card) -> Div {
             .map(|s| pip(s, 17.)),
     )
 }
-pub fn cover(n: usize) -> String {
-    format!("art/{n}.jpg")
-}
 pub fn picture(path: impl Into<ImageSource>) -> Img {
     img(path)
         .absolute()

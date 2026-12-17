@@ -1,8 +1,26 @@
 # Ludgic Builder
 
-A native Commander deck builder for Windows, Linux and macOS, built with Rust and [GPUI](https://gpui.rs). Generate a 100-card deck from a budget, build around a favorite commander, or start with one of six complete lists. Browse real card scans, read Oracle text and plan purchases in EUR or USD. Search, prices, suggestions, deck checks and saving work offline.
+A native Commander deck builder for Windows, Linux and macOS, built with Rust and [GPUI](https://gpui.rs). Generate a 100-card deck from a budget, build around a favorite commander, or start with one of 18 complete lists. Browse real card scans, read Oracle text and plan purchases in EUR or USD. Search, prices, suggestions, deck checks and saving work offline.
 
 ![Ludgic Builder showing the featured commander and recommended decks](docs/discover.jpg)
+
+## Find a starter deck
+
+Open **Discover → Starter decks** and choose EUR or USD. Enter what you want to spend on all 100 cards, or leave the budget blank. Pick a playstyle such as **Flying** or **Big creatures**. Open a deck for an opening-hand guide, a play tip and the complete list. **Build this deck** saves your chosen list and budget.
+
+![Six starters at €8 or less, with adapted lists marked as budget versions](docs/starters.jpg)
+
+The six original [starter lists](assets/starters) cost an estimated €6.90–€9.85 or $9.90–$15.75 each in the December 17 snapshot, including basic lands. These are singles estimates, excluding delivery and taxes. Live prices can change.
+
+The finder shows original decks first, cheapest first within each group. **Budget version** means cheaper cards were substituted or the list was rebuilt around the same commander to fit your limit. Only complete, fully priced results appear. Review the cards before buying, especially if a tight budget changed the strategy.
+
+## Explore the competitive meta
+
+**Discover → cEDH meta** includes six first-place multiplayer Commander lists from November 28 through December 13, 2026. Each preview shows the pilot, placement, event date and a link to the published result. These are dated tournament snapshots. Prices update separately. Some lists contain expensive cards.
+
+![Sisay Breach with tournament result, deck list and estimated price](docs/meta.jpg)
+
+The original tournament results and deck lists are available on Drawstep Daily for [Sisay](https://drawstepdaily.com/cedh-deck.php?id=94975), [Tasigur](https://drawstepdaily.com/cedh-deck.php?id=95915), [Tayam](https://drawstepdaily.com/cedh-deck.php?id=96044), [Talion](https://drawstepdaily.com/cedh-deck.php?id=95628), [Kinnan](https://drawstepdaily.com/cedh-deck.php?id=92608) and [Rocco](https://drawstepdaily.com/cedh-deck.php?id=88975).
 
 ## Generate a deck
 
@@ -84,14 +102,14 @@ See [build instructions and CI downloads](docs/build.md) for platform prerequisi
 cargo run --release --locked
 ```
 
-The [Build workflow](.github/workflows/build.yml) tests and packages Windows x64, Linux x64 and macOS Apple silicon builds. The macOS bundle is ad hoc signed and has no Apple notarization.
+The [Build workflow](.github/workflows/build.yml) tests and packages a Windows x64 EXE, Linux x86-64 AppImage and macOS Apple silicon DMG as Actions artifacts. The macOS bundle is ad hoc signed and has no Apple notarization.
 
 ## Rules and data
 
 - The embedded December 17, 2026 catalog contains 32,646 Commander-legal English paper cards and 3,734 solo commander candidates. Legality reflects the snapshot. Check the current [Commander rules](https://magic.wizards.com/en/formats/commander) for changes.
 - Checks cover one commander, 100 cards, printed color identity, singleton limits and common copy exceptions. Paired commanders and selectable identity colors are unsupported. Commanders with Rulebreaker or color-choice text get a manual review warning.
 - Lists autosave as `decks.json` in the platform's local app data directory. No account is needed. The app requests visible card scans from Scryfall using the printing ID. First views require internet access. Previously viewed images can load offline from a bounded local cache. Deck lists stay on the device.
-- Card records come from [Scryfall Oracle Cards and Default Cards](https://scryfall.com/docs/api/bulk-data), including popularity rankings from [EDHREC](https://edhrec.com/). To rebuild the bundled catalog and its offline starting prices, run `python tools/refresh_catalog.py` with Python 3.10 or later, then run `cargo test --locked` and rebuild.
-- The illustrations for the deck covers and banner were generated for this project. The display typeface is [Spectral](assets/fonts/OFL.txt). Interface icons include Lucide icons through GPUI Component.
+- Card records come from [Scryfall Oracle Cards and Default Cards](https://scryfall.com/docs/api/bulk-data), including popularity rankings from [EDHREC](https://edhrec.com/). To rebuild the bundled catalog and its offline starting prices, run `python tools/refresh_catalog.py` with Python 3.10 or later. Refresh covers with `python tools/refresh_covers.py`, then run `cargo test --locked` and rebuild.
+- Deck covers use [Scryfall art crops](https://scryfall.com/docs/api/images) for the commander’s actual printing. The 18 featured illustrations are bundled for offline use. Saved decks load the matching artwork on demand. See the [printing and artist credits](assets/art/manifest.rs) or open a card in the app. The display typeface is [Spectral](assets/fonts/OFL.txt). Interface icons include Lucide icons through GPUI Component.
 
 Ludgic Builder is unofficial fan content under the [Wizards Fan Content Policy](https://company.wizards.com/en/legal/fancontentpolicy). Wizards of the Coast does not sponsor or endorse this project. Magic card text, names and card images are property of Wizards of the Coast. © Wizards of the Coast LLC.

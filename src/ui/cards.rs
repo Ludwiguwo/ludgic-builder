@@ -58,6 +58,7 @@ impl Builder {
                         s.message = None;
                     } else {
                         s.market = currency;
+                        s.refresh_starters(cx);
                     }
                     cx.notify();
                 }))

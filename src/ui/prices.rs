@@ -32,7 +32,7 @@ impl Builder {
                 if view
                     .update(cx, |s, cx| {
                         if next.price_date() != catalog.price_date() {
-                            s.install_prices(next.clone());
+                            s.install_prices(next.clone(), cx);
                             s.prices_persisted = !matches!(status, Status::Unsaved);
                         }
                         s.prices = match status {
@@ -60,8 +60,9 @@ impl Builder {
         }));
     }
 
-    fn install_prices(&mut self, next: Catalog) {
+    fn install_prices(&mut self, next: Catalog, cx: &mut Context<Self>) {
         self.catalog = next;
+        self.refresh_starters(cx);
         self.reset_results();
         if let Page::Edit(i) = self.page {
             self.picks = self.decks[i].suggestions(&self.catalog);
@@ -75,6 +76,13 @@ impl Builder {
                 Some("Prices updated. Review the new estimate before fitting the deck.".into());
         }
         for dialog in [&mut self.dialog, &mut self.return_to] {
+            if matches!(dialog, Some(Dialog::Preview(preview)) if preview.shelf == Shelf::Starters)
+            {
+                *dialog = None;
+                self.message = Some(
+                    "Prices updated. Choose a starter again to see the latest estimate.".into(),
+                );
+            }
             if let Some(Dialog::Generate(form)) = dialog
                 && !matches!(form.stage, generator::Stage::Form)
             {

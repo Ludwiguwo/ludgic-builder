@@ -1,4 +1,29 @@
 use super::*;
+use crate::{meta::META, recommended::Recipe, starters::STARTERS};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shelf {
+    Recommended,
+    Starters,
+    Meta,
+}
+
+impl Shelf {
+    pub(super) fn recipe(self, i: usize) -> &'static Recipe {
+        match self {
+            Self::Recommended => &RECIPES[i],
+            Self::Starters => &STARTERS[i].recipe,
+            Self::Meta => &META[i].recipe,
+        }
+    }
+}
+
+pub(super) struct Preview {
+    pub shelf: Shelf,
+    pub index: usize,
+    pub deck: Deck,
+    pub adapted: bool,
+}
 
 impl Builder {
     pub(super) fn filters(&self, cx: &mut Context<Self>) -> Div {
@@ -38,16 +63,11 @@ impl Builder {
         let n = self.featured;
         let r = &RECIPES[n];
         let card = self.catalog.get(r.commander).unwrap();
-        let image = if n == 0 {
-            "art/featured.jpg".to_string()
-        } else {
-            cover(n)
-        };
         let prev = (n + RECIPES.len() - 1) % RECIPES.len();
         let next = (n + 1) % RECIPES.len();
         let controls = row()
             .absolute()
-            .bottom(px(22.))
+            .bottom(px(17.))
             .right(px(24.))
             .gap_2()
             .child(
@@ -102,9 +122,13 @@ impl Builder {
             .border_1()
             .border_color(rgb(0x655139))
             .child(
-                picture(image)
-                    .rounded(px(13.))
-                    .when(n != 0, |img| img.w(relative(0.69)).left(relative(0.31))),
+                div()
+                    .absolute()
+                    .h_full()
+                    .right_0()
+                    .w(relative(0.64))
+                    .overflow_hidden()
+                    .child(self.artwork(r.commander, cx)),
             )
             .child(
                 div()
@@ -113,8 +137,8 @@ impl Builder {
                     .rounded(px(13.))
                     .bg(linear_gradient(
                         90.,
-                        linear_color_stop(rgba(0x0c0e16f7), 0.23),
-                        linear_color_stop(rgba(0x0c0e1600), 0.68),
+                        linear_color_stop(rgba(0x161820ff), 0.37),
+                        linear_color_stop(rgba(0x16182000), 0.62),
                     )),
             )
             .child(
@@ -168,192 +192,426 @@ impl Builder {
                             .mt_2()
                             .gap_3()
                             .child(icon("arrow-right", 16., INK))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.dialog = Some(Dialog::Preview(n));
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(move |s, _, w, cx| s.show_list(n, w, cx))),
                     ),
+            )
+            .child(
+                pill(format!("Art by {}", card.artist))
+                    .absolute()
+                    .right_4()
+                    .top_4(),
             )
             .child(controls)
     }
 
+    pub(super) fn refresh_starters(&mut self, cx: &mut Context<Self>) {
+        self.starter_task = None;
+        self.starter_matches.clear();
+        cx.notify();
+        if self.shelf != Shelf::Starters {
+            return;
+        }
+        let Ok(budget) = pricing::parse_budget(&self.starter_input.read(cx).value()) else {
+            return;
+        };
+        let (catalog, market, style) = (self.catalog.clone(), self.market, self.starter_style);
+        // Replacing the task cancels the previous input's timer and result.
+        self.starter_task = Some(cx.spawn(async move |view, cx| {
+            if budget.is_some() {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(220))
+                    .await;
+            }
+            let results = cx
+                .background_executor()
+                .spawn(async move { crate::starter_finder::find(&catalog, market, budget, style) })
+                .await;
+            let _ = view.update(cx, |s, cx| {
+                s.starter_matches = results;
+                s.starter_task = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn artwork(&self, commander: &str, cx: &mut Context<Self>) -> Div {
+        let art = row()
+            .absolute()
+            .inset_0()
+            .justify_center()
+            .bg(linear_gradient(
+                135.,
+                linear_color_stop(rgb(0x413345), 0.),
+                linear_color_stop(rgb(0x1b2a34), 1.),
+            ));
+        if let Some(card) = self.catalog.get(commander) {
+            let id = &card.image_id;
+            // Character portraits usually place the face in the top third.
+            // Anchor the frame there while keeping full scenes centered.
+            let framed = |image: Img| {
+                let mut frame = div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .min_h(relative(1.));
+                if !matches!(commander, "The Ur-Dragon" | "Aesi, Tyrant of Gyre Strait") {
+                    frame.style().aspect_ratio = Some(1.5);
+                } else {
+                    frame = frame.h_full();
+                }
+                frame.child(image)
+            };
+            if crate::COVERS.iter().any(|(key, _)| key == id) {
+                return art.child(framed(picture(format!("art/{id}"))));
+            }
+            if let Some(image) = self
+                .pictures
+                .borrow_mut()
+                .get(id, false, PictureSize::Art, cx)
+            {
+                return art.child(framed(picture(image)));
+            }
+        }
+        art.child(icon("crest", 58., GOLD))
+    }
+
+    fn show_list(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (deck, adapted) = if self.shelf == Shelf::Starters {
+            let Some(found) = self.starter_matches.iter().find(|m| m.index == index) else {
+                return;
+            };
+            (found.deck.clone(), found.adapted)
+        } else {
+            let mut deck = self.shelf.recipe(index).deck();
+            deck.currency = self.market;
+            (deck, false)
+        };
+        self.dialog = Some(Dialog::Preview(Box::new(Preview {
+            shelf: self.shelf,
+            index,
+            deck,
+            adapted,
+        })));
+        self.message = None;
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn starter_controls(&self, cx: &mut Context<Self>) -> Div {
+        let amount = self.starter_input.read(cx).value();
+        let limit = pricing::parse_budget(&amount);
+        let style = self.starter_style;
+        let mut controls = col().gap_3()
+            .child(serif(32.).child("Find your first deck"))
+            .child(sub().text_size(px(15.)).child("Pick how you like to play. Each deck includes 100 cards, a guide to your opening hand and tips for your first game."))
+            .child(row().gap_2().mt_2()
+                .child(div().mr_2().font_weight(FontWeight::SEMIBOLD).child("Total budget"))
+                .child(div().w(px(130.)).child(Input::new(&self.starter_input)))
+                .child(sub().mr_3().child(self.market.code()))
+                .children([5,10,15,20].map(|n| {
+                    let preset = match self.market {Currency::Eur=>format!("€{n}"),Currency::Usd=>format!("${n}")};
+                    let active = limit == Ok(Some(n*100));
+                    row().id(("preset", n as usize)).h(px(32.)).px_3().rounded_md()
+                        .cursor_pointer().border_1().border_color(rgb(if active {GOLD} else {LINE}))
+                        .text_color(rgb(if active {GOLD} else {TEXT})).hover(|d|d.bg(rgb(GLOW)))
+                        .child(preset)
+                        .on_click(cx.listener(move |s,_,w,cx| {
+                            s.starter_input.update(cx,|field,cx| field.set_value(n.to_string(),w,cx));
+                            w.focus(&s.focus);
+                        }))
+                }))
+                .child(space())
+                .child(tab("reset-starters","Reset",false).on_click(cx.listener(|s,_,w,cx|{
+                    s.starter_style = None;
+                    s.starter_input.update(cx,|field,cx|field.set_value("",w,cx));
+                    s.refresh_starters(cx);
+                    w.focus(&s.focus);
+                }))))
+            .child(row().gap_1().flex_wrap().children(
+                std::iter::once((None,"Any style")).chain(STARTERS.iter().enumerate().map(|(i,s)|(Some(i),s.style)))
+                    .enumerate().map(|(i,(choice,text))| {
+                        tab(("starter-style",i),text,choice==style)
+                            .on_click(cx.listener(move|s,_,w,cx|{
+                                s.starter_style = choice;
+                                s.refresh_starters(cx);
+                                w.focus(&s.focus);
+                            }))
+                    })))
+            .child(divider());
+        let status = match limit {
+            Err(message) => sub().text_color(rgb(RED)).child(message),
+            _ if self.starter_task.is_some() => sub().child("Checking prices and finding affordable cards…"),
+            _ if self.starter_matches.is_empty() => sub().text_color(rgb(GOLD)).child("No fully priced deck fits. Try a higher budget, another style or a different market."),
+            Ok(limit) => {
+                let count = self.starter_matches.len();
+                let caption = match limit {
+                    Some(limit) => format!("{} at {} or less",if count==1 {"1 deck".into()} else {format!("{count} decks")},self.market.format(limit)),
+                    None => format!("{} starter deck{}", count, if count==1 {""} else {"s"}),
+                };
+                sub().child(format!("{caption}    ·    {} singles estimates, excluding delivery    ·    Original lists first, then budget versions",self.market.source()))
+            }
+        };
+        controls = controls.child(status);
+        controls.mb_4()
+    }
+
     pub(super) fn discover(&self, wide: bool, cx: &mut Context<Self>) -> Div {
-        let recipes: Vec<usize> = (0..RECIPES.len())
-            .filter(|&i| {
-                self.color.is_none_or(|c| {
-                    self.catalog
-                        .get(RECIPES[i].commander)
-                        .unwrap()
-                        .colors
-                        .contains(c)
-                })
-            })
-            .collect();
-        col().flex_1().min_h_0().child(
+        let shelf = self.shelf;
+        let pad = px(if wide { 44. } else { 28. });
+        let tabs = row()
+            .flex_none()
+            .w_full()
+            .max_w(px(1520.))
+            .px(pad)
+            .h(px(60.))
+            .gap_2()
+            .children(
+                [
+                    (Shelf::Recommended, "Recommended"),
+                    (Shelf::Starters, "Starter decks"),
+                    (Shelf::Meta, "cEDH meta"),
+                ]
+                .map(|(to, text)| {
+                    tab(text, text, shelf == to)
+                        .text_size(px(15.))
+                        .px_4()
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if s.shelf != to {
+                                s.shelf = to;
+                                s.color = None;
+                                s.message = None;
+                                s.refresh_starters(cx);
+                                w.focus(&s.focus);
+                            }
+                        }))
+                }),
+            )
+            .child(space())
+            .when(wide, |d| d.child(sub().child(self.market.source())))
+            .child(self.market_toggle(false, cx));
+        let mut content = col().flex_none().w_full().max_w(px(1520.)).px(pad).pb_6();
+        let mut indices: Vec<_> = match shelf {
+            Shelf::Recommended => {
+                content = content.child(self.hero(cx)).child(
+                    row()
+                        .mt(px(24.))
+                        .mb(px(14.))
+                        .gap_3()
+                        .child(serif(28.).child("Recommended decks"))
+                        .child(space())
+                        .child(sub().child("Color identity"))
+                        .child(self.filters(cx)),
+                );
+                (0..RECIPES.len()).collect()
+            }
+            Shelf::Starters => {
+                content = content.child(self.starter_controls(cx));
+                self.starter_matches.iter().map(|m| m.index).collect()
+            }
+            Shelf::Meta => {
+                content = content.child(row().gap_3()
+                    .child(serif(32.).child("Competitive Commander"))
+                    .child(space()).child(sub().child("Color identity")).child(self.filters(cx)))
+                    .child(sub().mt_2().mb_5().text_size(px(15.)).child("Winning multiplayer cEDH lists from November and December 2026. Open a deck for the pilot, event and published result."));
+                (0..META.len()).collect()
+            }
+        };
+        if let Some(c) = self.color
+            && shelf != Shelf::Starters
+        {
+            indices.retain(|i| {
+                self.catalog
+                    .get(shelf.recipe(*i).commander)
+                    .unwrap()
+                    .colors
+                    .contains(c)
+            });
+        }
+        let cols = if wide { 3 } else { 2 };
+        content = content
+            .child(
+                col().gap_5().children(
+                    indices
+                        .chunks(cols)
+                        .map(|indices| self.deck_row(indices, cols, true, cx)),
+                ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .mt_6()
+                    .child(self.price_status(cx))
+                    .child(
+                        sub()
+                            .id("about")
+                            .cursor_pointer()
+                            .hover(|d| d.text_color(rgb(GOLD)))
+                            .child("About Ludgic Builder   ·   Unofficial fan content")
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.dialog = Some(Dialog::About);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        col().flex_1().min_h_0().items_center().child(tabs).child(
             col()
-                .id("discover-scroll")
-                .size_full()
+                .id(("discover-scroll", shelf as usize))
+                .flex_1()
+                .min_h_0()
+                .w_full()
                 .overflow_y_scroll()
                 .items_center()
-                .child(
-                    col()
-                        .flex_none()
-                        .w_full()
-                        .max_w(px(1520.))
-                        .px(px(if wide { 44. } else { 28. }))
-                        .py(px(28.))
-                        .child(self.hero(cx))
-                        .child(
-                            row()
-                                .mt(px(26.))
-                                .mb(px(16.))
-                                .gap_3()
-                                .child(serif(28.).child("Recommended decks"))
-                                .child(space())
-                                .when(wide, |d| d.child(self.market_toggle(false, cx)))
-                                .child(sub().child("Color identity"))
-                                .child(self.filters(cx)),
-                        )
-                        .child(self.deck_grid(&recipes, true, wide, cx))
-                        .child(
-                            row()
-                                .w_full()
-                                .justify_between()
-                                .mt_6()
-                                .child(self.price_status(cx))
-                                .child(
-                                    sub()
-                                        .id("about")
-                                        .cursor_pointer()
-                                        .hover(|d| d.text_color(rgb(GOLD)))
-                                        .child("About Ludgic Builder   ·   Unofficial fan content")
-                                        .on_click(cx.listener(|s, _, _, cx| {
-                                            s.dialog = Some(Dialog::About);
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                ),
+                .child(content),
         )
     }
 
-    fn deck_grid(
+    fn deck_row(
         &self,
         indices: &[usize],
-        recipes: bool,
-        wide: bool,
+        cols: usize,
+        curated: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let cols = if wide { 3 } else { 2 };
-        col()
-            .gap(px(20.))
-            .children(indices.chunks(cols).map(|line| {
+        div()
+            .flex()
+            .flex_row()
+            .w_full()
+            .gap_5()
+            .children(indices.iter().map(|&i| self.deck_tile(i, curated, cx)))
+            .children((indices.len()..cols).map(|_| space()))
+    }
+
+    fn deck_tile(&self, i: usize, curated: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let shelf = self.shelf;
+        let mut detail = None;
+        let mut adapted = false;
+        let (name, leader, tag, cost) = if curated {
+            let recipe = shelf.recipe(i);
+            let cost = if shelf == Shelf::Starters {
+                let found = self.starter_matches.iter().find(|m| m.index == i).unwrap();
+                adapted = found.adapted;
+                detail = Some(recipe.description.to_string());
+                self.market.format(found.cost)
+            } else {
+                if shelf == Shelf::Meta {
+                    let result = &META[i];
+                    detail = Some(format!("{}    ·    {}", result.date, result.event));
+                }
+                cards::total_label(
+                    &Deck {
+                        currency: self.market,
+                        ..recipe.deck()
+                    },
+                    &self.catalog,
+                )
+            };
+            let tag = match shelf {
+                Shelf::Recommended => recipe.archetype,
+                Shelf::Starters => STARTERS[i].style,
+                Shelf::Meta => META[i].place,
+            };
+            (recipe.title, recipe.commander, tag.to_owned(), cost)
+        } else {
+            let deck = &self.decks[i];
+            (
+                deck.name.as_str(),
+                deck.commander.as_str(),
+                format!("{} / 100 cards", deck.count()),
+                cards::total_label(deck, &self.catalog),
+            )
+        };
+        let colors = self.catalog.get(leader).map_or("", |c| c.colors.as_str());
+        let banner = div()
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(px(152.))
+            .overflow_hidden()
+            .child(self.artwork(leader, cx))
+            .child(div().absolute().inset_0().bg(linear_gradient(
+                0.,
+                linear_color_stop(rgba(0x08091099), 0.),
+                linear_color_stop(rgba(0x08091000), 0.45),
+            )))
+            .when(adapted, |d| {
+                d.child(
+                    pill("Budget version")
+                        .absolute()
+                        .top_3()
+                        .left_3()
+                        .text_color(rgb(GOLD)),
+                )
+            })
+            .child(
                 row()
-                    .w_full()
-                    .items_start()
-                    .gap(px(20.))
-                    .children(line.iter().map(|&i| {
-                        let deck;
-                        let (name, leader, tag, art) = if recipes {
-                            let r = &RECIPES[i];
-                            (r.title, r.commander, r.archetype.to_string(), Some(i))
-                        } else {
-                            deck = &self.decks[i];
-                            (
-                                deck.name.as_str(),
-                                deck.commander.as_str(),
-                                format!("{} / 100 cards", deck.count()),
-                                RECIPES.iter().position(|r| r.commander == deck.commander),
-                            )
-                        };
-                        let cost = if recipes {
-                            cards::total_label(
-                                &Deck {
-                                    currency: self.market,
-                                    ..RECIPES[i].deck()
-                                },
-                                &self.catalog,
-                            )
-                        } else {
-                            cards::total_label(&self.decks[i], &self.catalog)
-                        };
-                        let colors = self.catalog.get(leader).map_or("", |c| c.colors.as_str());
-                        let title = if leader.is_empty() {
-                            "Choose a commander"
-                        } else {
-                            leader
-                        };
-                        let art = art.unwrap_or_else(|| match colors.chars().next() {
-                            Some('G') => 4,
-                            Some('U') => 1,
-                            Some('B') => 2,
-                            Some('W') => 3,
-                            Some('R') => 0,
-                            _ => 5,
-                        });
-                        let banner = div()
-                            .relative()
-                            .w_full()
-                            .h(px(144.))
-                            .flex_none()
-                            .overflow_hidden()
-                            .child(picture(cover(art)).rounded_t(px(10.)))
-                            .child(div().absolute().inset_0().rounded_t(px(10.)).bg(
-                                linear_gradient(
-                                    0.,
-                                    linear_color_stop(rgba(0x13151c99), 0.),
-                                    linear_color_stop(rgba(0x13151c00), 0.40),
-                                ),
-                            ))
+                    .absolute()
+                    .left_3()
+                    .right_3()
+                    .bottom_3()
+                    .justify_between()
+                    .child(pill(tag))
+                    .child(mana(colors, 20.)),
+            );
+        panel()
+            .id(("deck-cover", i))
+            .flex_1()
+            .min_w_0()
+            .bg(rgb(PANEL))
+            .cursor_pointer()
+            .hover(|d| d.border_color(rgb(GOLD)).bg(rgb(GLOW)))
+            .child(banner)
+            .child(
+                col()
+                    .px_4()
+                    .py_3()
+                    .gap_1()
+                    .child(
+                        row()
+                            .gap_2()
                             .child(
-                                row()
-                                    .absolute()
-                                    .left(px(14.))
-                                    .right(px(14.))
-                                    .bottom(px(12.))
-                                    .justify_between()
-                                    .child(pill(tag))
-                                    .child(mana(colors, 20.)),
-                            );
-                        panel()
-                            .id(("deck-cover", i))
-                            .flex_1()
-                            .min_w_0()
-                            .bg(rgb(PANEL))
-                            .cursor_pointer()
-                            .hover(|d| d.border_color(rgb(GOLD)).bg(rgb(GLOW)))
-                            .child(banner)
-                            .child(
-                                row()
-                                    .px_4()
-                                    .h(px(80.))
-                                    .gap_2()
-                                    .child(
-                                        col()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_1()
-                                            .child(serif(22.).truncate().child(name.to_owned()))
-                                            .child(sub().truncate().child(title.to_owned())),
-                                    )
-                                    .child(sub().text_color(rgb(GOLD)).child(cost))
-                                    .child(icon("chevron-right", 19., GOLD)),
+                                serif(22.)
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .child(name.to_owned()),
                             )
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                if recipes {
-                                    s.dialog = Some(Dialog::Preview(i));
-                                    cx.notify();
-                                } else {
-                                    s.go(Page::Edit(i), w, cx);
-                                }
-                            }))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(GOLD))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(cost),
+                            )
+                            .child(icon("chevron-right", 17., GOLD)),
+                    )
+                    .child(sub().truncate().child(if leader.is_empty() {
+                        "Choose a commander".into()
+                    } else {
+                        leader.to_owned()
                     }))
-                    .children((line.len()..cols).map(|_| space()))
+                    .when_some(detail, |d, info| {
+                        d.child(
+                            sub()
+                                .mt_1()
+                                .text_color(rgb(0xdcd9d6))
+                                .when(shelf == Shelf::Meta, |d| d.truncate())
+                                .child(info),
+                        )
+                    }),
+            )
+            .on_click(cx.listener(move |s, _, w, cx| {
+                if curated {
+                    s.show_list(i, w, cx);
+                } else {
+                    s.go(Page::Edit(i), w, cx);
+                }
             }))
     }
 
     pub(super) fn collection(&self, wide: bool, cx: &mut Context<Self>) -> Div {
-        let indices: Vec<_> = (0..self.decks.len()).collect();
+        let cols = if wide { 3 } else { 2 };
         col()
             .flex_1()
             .min_h_0()
@@ -374,7 +632,7 @@ impl Builder {
                         ),
                     ),
             )
-            .when(indices.is_empty(), |d| {
+            .when(self.decks.is_empty(), |d| {
                 d.child(
                     panel()
                         .flex_1()
@@ -403,13 +661,25 @@ impl Builder {
                         ),
                 )
             })
-            .when(!indices.is_empty(), |d| {
+            .when(!self.decks.is_empty(), |d| {
                 d.child(
-                    div()
-                        .id("saved-scroll")
-                        .flex_1()
-                        .overflow_y_scroll()
-                        .child(self.deck_grid(&indices, false, wide, cx)),
+                    uniform_list(
+                        "saved-scroll",
+                        self.decks.len().div_ceil(cols),
+                        cx.processor(move |s, range: std::ops::Range<usize>, _, cx| -> Vec<Div> {
+                            range
+                                .map(|line| {
+                                    let indices: Vec<_> = (line * cols
+                                        ..((line + 1) * cols).min(s.decks.len()))
+                                        .collect();
+                                    s.deck_row(&indices, cols, false, cx).pb_5()
+                                })
+                                .collect()
+                        }),
+                    )
+                    .flex_1()
+                    .min_h_0()
+                    .w_full(),
                 )
             })
     }
